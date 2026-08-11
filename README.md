@@ -1,91 +1,125 @@
-# vt - visual terminal
+# vt - Visual Terminal
 
-**用 Rust 打造的终端媒体播放器，让你在命令行里看视频！**
+A Rust-based terminal media player for video and image playback in the terminal.
 
-> 暂时不作二进制分发，请自行构建！
+> Binary releases are not provided. Build from source or use `cargo install`.
 
-## 特性
+## Features
 
-- **视频播放** - 基于 FFmpeg 解码，支持常见视频格式
-- **音频播放** - 可选音频输出（--audio 参数）
-- **多协议支持** - 自动检测 Kitty/Sixel 终端图形协议
-- **丰富色彩** - Sixel 模式支持 2-256 色和多种抖动算法
-- **自由缩放** - 通过 --scale 调整视频尺寸
-- **状态显示** - verbose 模式实时显示 FPS 和帧数
-- **ratatui中图片渲染** - 参考examples使用
+- **Video playback** — FFmpeg decoding for common video formats
+- **Image support** — load image files directly with automatic fallback to FFmpeg
+- **Audio playback** — optional audio output via `-a` / `--audio`
+- **Auto protocol selection** — prefers Kitty, falls back to Sixel, then HalfBlock
+- **Multiple rendering backends** — `kitty`, `sixel`, `halfblock`, `braille`, `ascii`
+- **Sixel configuration** — `--colors` and optional `sixel-rs` quality/diffusion settings
+- **Scaling and sizing** — `--scale`, `--size`, and `--center`
+- **Verbose status** — display FPS and frame statistics during playback
+- **Ratatui example** — terminal GUI image renderer with `--features ratatui`
 
-**注意sixel解码器有两种实现，`pure rust` or `sixel-rs`**
+> Note: Sixel decoding has two implementations. The default built-in encoder works without extra features. The `sixel-rs` backend is enabled with `--features sixel-rs`.
 
-## cli构建
+## Requirements
+
+- Rust toolchain
+- FFmpeg installed
+
+## Build
+
 ```bash
-cargo build -r --features sixel-rs # 依赖sixel-rs
+# Build normal release
+cargo build -r
 
-#or
+# Build with sixel-rs support
+cargo build -r --features sixel-rs
 
-cargo build -r # rust实现
-
+# Build the ratatui example
+cargo build -r --features ratatui
 ```
 
-## ratatui 使用
+## Run the ratatui example
+
 ```bash
- cargo run --example ratatui --features ratatui -- /path/to/image
+cargo run --example ratatui --features ratatui -- /path/to/image
 ```
 
-
-
-## 安装
+## Install
 
 ```bash
-
-# archlinux
+# Arch Linux
 paru -S ffmpeg
 
-# ffmpeg version n8.1.1 Copyright (c) 2000-2026 the FFmpeg developers
-#   built with gcc 16.1.1 (GCC) 20260430
-
+# Install from git
 cargo install --git https://github.com/akirco/vt
-
 ```
 
-## 使用
+## Usage
 
 ```bash
-# 基本播放
-vt video.mp4
-
-# 启用音频
-vt video.mp4 -a
-
-# 缩放播放
-vt video.mp4 -s 0.5
-
-# Sixel 模式调优
-vt video.mp4 -c 128 -d fs -q high
-
-# 指定渲染协议
-vt video.mp4 -p ascii # halfblock, braille
+vt <input>
 ```
 
-## 同类项目
+`<input>` can be a video or image file. Use `-` or pipe data in on stdin.
 
-| 项目                                               | 语言   | 特点                                   |
-| -------------------------------------------------- | ------ | -------------------------------------- |
-| **vt**                                             | Rust   | 多协议、音频支持、高性能               |
-| [timg](https://github.com/hzeller/timg)            | C++    | 功能最全，支持摄像头、PDF、多线程解码  |
-| [chafa](https://github.com/hpjansson/chafa)        | C      | 图像转换神器，支持丰富符号集和色彩空间 |
-| [viu](https://github.com/atanunq/viu)              | Rust   | 轻量图像查看器，支持 iTerm/Kitty       |
-| [buddy](https://github.com/JVSCHANDRADITHYA/buddy) | Python | 灵感来源，3种渲染模式，区域平均降采样  |
-| [see](https://github.com/svanichkin/see/)          | Go     | 支持音频播放                           |
+### Common options
 
-## 存在的问题
+- `-s, --scale <factor>` — scale output size
+- `-c, --colors <n>` — number of Sixel colors (2-255)
+- `-p, --protocol <value>` — force protocol: `sixel`, `kitty`, `halfblock`, `braille`, `ascii`
+- `-a, --audio` — enable audio playback
+- `-v, --verbose` — show status information
+- `--size <WxH>` — output dimensions in characters
+- `-C, --center` — center rendered output
+- `--diffusion <method>` — sixel-rs diffusion method (`auto`, `fs`, etc.)
+- `--quality <level>` — sixel-rs quality (`auto`, `low`, `high`, `full`)
 
-1. **无交互控制** - 不支持暂停、快进、快退、音量调节
-2. **缺少循环播放** - 视频播放完即退出，无法循环
-3. **终端变化无响应** - 播放时改变终端大小不会自适应
-4. **cli 参数分组**
+### Examples
 
----
+```bash
+# Basic playback
+vt video.mp4
 
-**灵感来源**：[buddy](https://github.com/JVSCHANDRADITHYA/buddy)
+# Enable audio
+vt video.mp4 -a
 
----
+# Scale playback to 50%
+vt video.mp4 -s 0.5
+
+# Force ASCII rendering
+vt video.mp4 -p ascii
+
+# Use custom output size and center the image
+vt image.png --size 80x40 -C
+
+# Use sixel-rs backend for improved sixel rendering
+cargo run -r --features sixel-rs -- video.mp4 -p sixel --colors 128 --quality high --diffusion fs
+```
+
+## Protocol behavior
+
+If no protocol is forced, `vt` selects output mode automatically:
+
+1. `kitty` if Kitty-compatible environment is detected
+2. `sixel` if Sixel-compatible terminal is detected
+3. `halfblock` as fallback
+
+## Known limitations
+
+1. No interactive playback controls (pause, seek, volume)
+2. No loop playback support
+3. Terminal resize is not adaptive during playback
+4. CLI option grouping can be improved
+
+## Related projects
+
+| Project                                             | Language | Notes                                         |
+| --------------------------------------------------- | -------- | --------------------------------------------- |
+| **vt**                                              | Rust     | Multi-protocol terminal media player          |
+| [timg](https://github.com/hzeller/timg)             | C++      | Supports camera, PDF, and multithreaded decoding |
+| [chafa](https://github.com/hpjansson/chafa)         | C        | Image conversion tool with rich color modes   |
+| [viu](https://github.com/atanunq/viu)               | Rust     | Lightweight terminal image viewer             |
+| [buddy](https://github.com/JVSCHANDRADITHYA/buddy)  | Python   | Inspiration project with multiple render modes |
+| [see](https://github.com/svanichkin/see/)           | Go       | Terminal image viewer with audio support      |
+
+## Inspiration
+
+Inspired by [buddy](https://github.com/JVSCHANDRADITHYA/buddy).
