@@ -20,16 +20,18 @@ use vt::ratatui::{AsyncImageState, AsyncImageWidget, FontSize, ImageWorker};
 struct App {
     should_quit: bool,
     protocol: ImageProtocol,
+    compress: bool,
     show_help: bool,
     image_worker: ImageWorker,
     image_state: Option<AsyncImageState>,
 }
 
 impl App {
-    fn new(protocol: ImageProtocol) -> Self {
+    fn new(protocol: ImageProtocol, compress: bool) -> Self {
         Self {
             should_quit: false,
             protocol,
+            compress,
             show_help: true,
             image_worker: ImageWorker::new(),
             image_state: None,
@@ -48,15 +50,17 @@ impl App {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let image_path = args.get(1).cloned().unwrap_or_else(|| {
-        eprintln!("Usage: ratatui-example <image_path>");
+        eprintln!("Usage: ratatui-example <image_path> [protocol] [--compress]");
         std::process::exit(1);
     });
 
-    let protocol = vt::protocol::determine_protocol(None);
-    let img = image::open(&image_path).unwrap_or_else(|e| {
-        eprintln!("Failed to load image: {}", e);
+    let protocol = vt::protocol::determine_protocol(args.get(2).map(|s| s.as_str()));
+    let compress = args.iter().any(|a| a == "--compress");
+
+    if !std::path::Path::new(&image_path).exists() {
+        eprintln!("Failed to load image: {} does not exist", image_path);
         std::process::exit(1);
-    });
+    }
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -64,20 +68,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let mut app = App::new(protocol);
-    app.image_state = Some(AsyncImageState::new(img));
+    let mut app = App::new(protocol, compress);
+    app.image_state = Some(AsyncImageState::from_path(&image_path));
 
     let tick_rate = Duration::from_millis(100);
 
     loop {
         terminal.draw(|f| ui(f, &mut app))?;
 
-        if event::poll(tick_rate)? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
-                    app.on_key(key.code);
-                }
-            }
+        if event::poll(tick_rate)?
+            && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            app.on_key(key.code);
         }
 
         if app.should_quit {
@@ -131,7 +134,8 @@ fn render_image(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(Block::default().borders(Borders::ALL).title("Image"), area);
 
     if let Some(ref mut state) = app.image_state {
-        let widget = AsyncImageWidget::new(&mut app.image_worker, app.protocol, 255);
+        let widget = AsyncImageWidget::new(&mut app.image_worker, app.protocol, 255)
+            .with_compression(app.compress);
         f.render_stateful_widget(widget, inner, state);
     }
 }

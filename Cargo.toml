@@ -11,21 +11,23 @@ path = "src/lib.rs"
 [[bin]]
 name = "vt"
 path = "src/main.rs"
+required-features = ["video"]
+
+[[example]]
+name = "ratatui"
+required-features = ["ratatui"]
 
 [dependencies]
 base64 = "0.23.1"
-clap = { version = "4.6.1", features = ["derive"] }
-ctrlc = "3.5.2"
-ffmpeg-next = "9.0.0"
+flate2 = "1.1.11"
+clap = { version = "4.6.10", features = ["derive"], optional = true }
+ctrlc = { version = "3.5.4", optional = true }
+ffmpeg-next = { version = "9.1.0", optional = true }
 image = "0.25.10"
-libc = "0.2.189"
-rodio = {
-  version = "0.22.2",
-  default-features = false,
-  features = ["mp4", "playback"]
-}
+libc = "0.2.191"
+rodio = {version = "0.22.2",default-features = false,features = ["mp4", "playback"],optional = true}
 terminal_size = "0.4.4"
-thiserror = "2.0.20"
+thiserror = "2.0.21"
 
 [dependencies.ratatui]
 version = "0.30.2"
@@ -40,7 +42,8 @@ crossterm = "0.29.0"
 ratatui = "0.30.2"
 
 [features]
-default = []
+default = ["video"]
+video = ["dep:clap", "dep:ctrlc", "dep:ffmpeg-next", "dep:rodio"]
 ratatui = ["dep:ratatui"]
 sixel-rs = ["dep:sixel-rs"]
 

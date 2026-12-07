@@ -17,6 +17,9 @@ pub enum Error {
     #[error("Scaling not set")]
     ScalingNotSet,
 
+    #[error("Decoder produced a frame without a usable pixel format")]
+    UndecodableFrame,
+
     #[error("Args error: {0}")]
     Args(String),
 
@@ -32,12 +35,14 @@ impl From<image::ImageError> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+#[cfg(feature = "video")]
 impl From<ffmpeg_next::Error> for Error {
     fn from(e: ffmpeg_next::Error) -> Self {
         Error::Ffmpeg(e.to_string())
     }
 }
 
+#[cfg(feature = "video")]
 impl From<ctrlc::Error> for Error {
     fn from(e: ctrlc::Error) -> Self {
         Error::Io(std::io::Error::other(e.to_string()))

@@ -10,6 +10,7 @@ A Rust-based terminal media player for video and image playback in the terminal.
 - **Image support** — load image files directly with automatic fallback to FFmpeg
 - **Audio playback** — optional audio output via `-a` / `--audio`
 - **Auto protocol selection** — prefers Kitty, falls back to Sixel, then HalfBlock
+- **Kitty shared memory transfer** — `t=s` when the terminal supports it, base64 otherwise
 - **Multiple rendering backends** — `kitty`, `sixel`, `halfblock`, `braille`, `ascii`
 - **Sixel configuration** — `--colors` and optional `sixel-rs` quality/diffusion settings
 - **Scaling and sizing** — `--scale`, `--size`, and `--center`
@@ -21,7 +22,7 @@ A Rust-based terminal media player for video and image playback in the terminal.
 ## Requirements
 
 - Rust toolchain
-- FFmpeg installed
+- FFmpeg installed (only needed for the `video` feature, which is enabled by default)
 
 ## Build
 
@@ -36,11 +37,54 @@ cargo build -r --features sixel-rs
 cargo build -r --features ratatui
 ```
 
+### Feature flags
+
+| Feature    | Default | Description                                                              |
+| ---------- | ------- | ------------------------------------------------------------------------ |
+| `video`    | yes     | FFmpeg decoding, audio playback and the `vt` binary. Needs FFmpeg.       |
+| `ratatui`  | no      | Terminal GUI image renderer (library module + example).                  |
+| `sixel-rs` | no      | Use the `sixel-rs` encoder instead of the built-in one.                  |
+
+The rendering backends (`sixel`, `kitty`, `halfblock`, `braille`, `ascii`) do not
+depend on FFmpeg. Building the ratatui image viewer without it:
+
+```bash
+# No FFmpeg / ALSA required
+cargo build -r --no-default-features --features ratatui
+```
+
 ## Run the ratatui example
 
 ```bash
 cargo run --example ratatui --features ratatui -- /path/to/image
 ```
+
+The protocol is detected automatically; pass one to force it:
+
+```bash
+cargo run --example ratatui --features ratatui -- /path/to/image halfblock
+# kitty | sixel | halfblock | braille | ascii
+```
+
+On kitty, `--compress` deflates the transmitted image (`o=z`) before base64
+encoding. How much that saves depends entirely on the content: screenshots,
+diagrams and other flat pictures shrink by roughly 5–10x (a smooth 1080p
+gradient measures ~8x, a flat colour >200x), while photographic content is
+already close to incompressible and gains nothing (measured 1.00x on noise,
+where the compressed payload is marginally larger). Only enable it on a
+terminal that supports `o=z`; the flag is off by default because a terminal
+that does not understand it renders garbage.
+
+```bash
+cargo run --example ratatui --features ratatui -- /path/to/image kitty --compress
+```
+
+The image is decoded in a worker thread and scaled down to the size the
+protocol needs, so the caller only ever holds the small copy. Decoding itself
+still needs the whole picture in memory for a moment, but the scaled copy
+avoids the extra full size intermediate buffer that
+`DynamicImage::resize_exact` allocates (measured peak RSS for a 6000×4000
+source: 72 MB instead of 171 MB).
 
 ## Install
 
@@ -59,6 +103,14 @@ vt <input>
 ```
 
 `<input>` can be a video or image file. Use `-` or pipe data in on stdin.
+
+Piped input cannot be seeked, so containers whose index sits at the end of the
+file (a plain MP4) cannot be demuxed from a pipe. `vt` says so instead of
+hanging; remux with `-movflags +faststart` or pass the file path:
+
+```bash
+yt-dlp -o - --remux-video mp4 <URL> | vt -     # mp4 from yt-dlp is faststart
+```
 
 ### Common options
 
@@ -101,6 +153,67 @@ If no protocol is forced, `vt` selects output mode automatically:
 1. `kitty` if Kitty-compatible environment is detected
 2. `sixel` if Sixel-compatible terminal is detected
 3. `halfblock` as fallback
+
+## Performance on kitty
+
+A maximised kitty window is a few million pixels, and the base64 form of one
+1080p frame is ~7.9 MB of escape codes. At 24 fps that asks the terminal to
+parse and decode ~190 MB/s of text, which no terminal can sustain. So `vt`
+sends pixels over kitty's shared memory transport (`t=s`) instead:
+
+| window | base64 per frame | shared memory per frame |
+|---|---|---|
+| 1280×720 | 3.7 MB | ~100 B |
+| 1920×1032 | 7.9 MB | ~100 B |
+| 2560×1400 | 14.4 MB | ~100 B |
+
+The transport is negotiated once at startup with an `a=q` query and falls back
+to base64 whenever the terminal does not answer `OK` — an older kitty,
+WezTerm, iTerm2, a stdin that is not a terminal, or a container without a
+usable `/dev/shm`. Nothing needs configuring, and `-v` reports which one is in
+use (`P:kitty/shm` or `P:kitty/b64`).
+
+Frames that fall more than one frame interval behind the playback timeline are
+dropped rather than drawn late. Without that, a terminal that cannot keep up
+turns playback into permanent slow motion. Measured on a 3 s / 24 fps / 1080p
+clip with the output throttled to 50 MB/s: 11.1 s of wall clock before, 3.2 s
+after, with 53 of the 72 frames dropped. `-v` prints how many were dropped.
+
+### Sixel
+
+Sixel is generated on the CPU per frame, so the cost scales with the window:
+the encoder used to spend most of its time sorting every pixel through an index
+array, which put a maximised window at ~2 fps. Four changes, each measured
+before being kept:
+
+- splitting the colour boxes with a selection instead of a sort,
+- detecting the "few colours" case with a fixed-size table instead of hashing
+  every pixel,
+- touching only the colours present in a column when a band is written, and
+  reusing the per-colour string buffers instead of reallocating them every band,
+- building the palette from a sampled quarter of the pixels, which is where
+  most of the remaining time had gone.
+
+| window | before | after |
+|---|---|---|
+| 1280×720 | 278 ms | 15 ms |
+| 1600×900 | 472 ms | 22 ms |
+| 2560×1400 | 1413 ms | 52 ms |
+
+The palette search also got finer: it sampled 8 levels per channel, which is
+where the banding on gradients came from. 16 levels costs ~11% more bytes on
+real content and lifts a gradient from 33.8 dB to 40.2 dB (measured with a
+sixel decoder against the source).
+
+Sampling the palette search is not free: a pure gradient at 16 colours loses
+0.6 dB (39.1 → 38.5). On real photographs it gains 1.4 dB at 255 colours and
+3.7 dB at 16, because a palette built from a quarter of the pixels is no worse
+an estimate of the colour distribution — it is just a different one, and here a
+better one. Images that fit the palette are untouched and still reproduced
+exactly.
+
+A 1602×901 window now plays a 24 fps clip at 24.2 fps with no dropped frames;
+the encoder used to exceed the frame budget on its own at that size.
 
 ## Known limitations
 

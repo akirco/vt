@@ -16,12 +16,15 @@ use std::sync::mpsc;
 pub struct VideoDecoder {
     decoder: ffmpeg::codec::decoder::Video,
     scaler: Option<Context>,
+    /// Pixel format and size the current scaler was built for.
+    scaled_from: Option<(Pixel, u32, u32)>,
     target_width: u32,
     target_height: u32,
     orig_width: u32,
     orig_height: u32,
     decoded_frame: ffmpeg::util::frame::Video,
     rgb_frame: ffmpeg::util::frame::Video,
+    eof_sent: bool,
 }
 
 impl VideoDecoder {
@@ -38,12 +41,14 @@ impl VideoDecoder {
         Ok(Self {
             decoder,
             scaler: None,
+            scaled_from: None,
             target_width: orig_width,
             target_height: orig_height,
             orig_width,
             orig_height,
             decoded_frame: ffmpeg::util::frame::Video::empty(),
             rgb_frame: ffmpeg::util::frame::Video::empty(),
+            eof_sent: false,
         })
     }
 
@@ -55,20 +60,53 @@ impl VideoDecoder {
         self.decoded_frame.pts()
     }
 
+    /// Set the size frames are scaled to.
+    ///
+    /// The swscale context itself is built from the first decoded frame rather
+    /// than here: stream parameters can arrive without a pixel format — a
+    /// piped MP4 has no extradata until the first packet is decoded — and
+    /// libswscale aborts the whole process instead of returning an error when
+    /// asked to describe a format it does not know.
     pub fn set_scaling(&mut self, target_width: u32, target_height: u32) -> Result<()> {
+        self.target_width = target_width;
+        self.target_height = target_height;
+        self.scaler = None;
+        self.scaled_from = None;
+        self.rgb_frame = ffmpeg::util::frame::Video::empty();
+        Ok(())
+    }
+
+    /// Build the scaler for the frame that is about to be converted, or reuse
+    /// the existing one when the source has not changed.
+    fn ensure_scaler(&mut self) -> Result<()> {
+        let source = (
+            self.decoded_frame.format(),
+            self.decoded_frame.width(),
+            self.decoded_frame.height(),
+        );
+        if self.scaler.is_some() && self.scaled_from == Some(source) {
+            return Ok(());
+        }
+        if source.0 == Pixel::None || source.1 == 0 || source.2 == 0 {
+            return Err(Error::UndecodableFrame);
+        }
+
         let scaler = Context::get(
-            self.decoder.format(),
-            self.orig_width,
-            self.orig_height,
+            source.0,
+            source.1,
+            source.2,
             Pixel::RGB24,
-            target_width,
-            target_height,
+            self.target_width,
+            self.target_height,
             Flags::BILINEAR,
         )
         .map_err(|e| Error::Ffmpeg(e.to_string()))?;
+
+        // A fresh context may write a different geometry, so the destination
+        // frame has to be allocated again.
+        self.rgb_frame = ffmpeg::util::frame::Video::empty();
         self.scaler = Some(scaler);
-        self.target_width = target_width;
-        self.target_height = target_height;
+        self.scaled_from = Some(source);
         Ok(())
     }
 
@@ -93,27 +131,30 @@ impl VideoDecoder {
         }
     }
 
+    fn scale_into(&mut self, output_buffer: &mut Vec<u8>) -> Result<()> {
+        self.ensure_scaler()?;
+        let Some(scaler) = self.scaler.as_mut() else {
+            return Err(Error::ScalingNotSet);
+        };
+        scaler
+            .run(&self.decoded_frame, &mut self.rgb_frame)
+            .map_err(|e| Error::Ffmpeg(e.to_string()))?;
+        self.copy_frame(output_buffer);
+        Ok(())
+    }
+
     pub fn process_packet(
         &mut self,
         packet: &ffmpeg::packet::Packet,
         output_buffer: &mut Vec<u8>,
     ) -> Result<bool> {
-        if self.scaler.is_none() {
-            return Err(Error::ScalingNotSet);
-        }
-
         let mut drained = false;
         loop {
             match self.decoder.send_packet(packet) {
                 Ok(()) => break,
                 Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {
                     if self.decoder.receive_frame(&mut self.decoded_frame).is_ok() {
-                        self.scaler
-                            .as_mut()
-                            .unwrap()
-                            .run(&self.decoded_frame, &mut self.rgb_frame)
-                            .map_err(|e| Error::Ffmpeg(e.to_string()))?;
-                        self.copy_frame(output_buffer);
+                        self.scale_into(output_buffer)?;
                         drained = true;
                     }
                 }
@@ -122,19 +163,35 @@ impl VideoDecoder {
         }
 
         if !drained {
-            if let Ok(()) = self.decoder.receive_frame(&mut self.decoded_frame) {
-                self.scaler
-                    .as_mut()
-                    .unwrap()
-                    .run(&self.decoded_frame, &mut self.rgb_frame)
-                    .map_err(|e| Error::Ffmpeg(e.to_string()))?;
-                self.copy_frame(output_buffer);
+            if self.decoder.receive_frame(&mut self.decoded_frame).is_ok() {
+                self.scale_into(output_buffer)?;
                 return Ok(true);
             }
             Ok(false)
         } else {
             Ok(true)
         }
+    }
+
+    /// Signal end of stream and release the frames the decoder still holds.
+    ///
+    /// Returns true when a frame was written to `output_buffer`, false once the
+    /// decoder is drained.
+    pub fn flush(&mut self, output_buffer: &mut Vec<u8>) -> Result<bool> {
+        if !self.eof_sent {
+            match self.decoder.send_eof() {
+                Ok(()) => self.eof_sent = true,
+                Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {}
+                Err(e) => return Err(Error::Ffmpeg(e.to_string())),
+            }
+        }
+
+        if self.decoder.receive_frame(&mut self.decoded_frame).is_ok() {
+            self.scale_into(output_buffer)?;
+            return Ok(true);
+        }
+
+        Ok(false)
     }
 }
 
@@ -196,6 +253,8 @@ pub fn run(config: &config::Config, protocol: ImageProtocol) -> Result<()> {
     let (target_width, target_height) =
         fit_dimensions(orig_width, orig_height, config.scale, config.size, protocol);
 
+    let mut audio_player = None;
+    let mut audio_stream = None;
     let audio_stream_info = if config.audio {
         ictx.streams()
             .best(ffmpeg::media::Type::Audio)
@@ -204,52 +263,38 @@ pub fn run(config: &config::Config, protocol: ImageProtocol) -> Result<()> {
         None
     };
 
-    let mut audio_player = None;
-    let audio_sender = if let Some((audio_stream_index, audio_params)) = audio_stream_info {
-        let audio_decoder = ffmpeg::codec::context::Context::from_parameters(audio_params)
+    if let Some((audio_stream_index, audio_params)) = audio_stream_info {
+        let decoder = ffmpeg::codec::context::Context::from_parameters(audio_params)
             .ok()
-            .and_then(|ctx| ctx.decoder().audio().ok());
+            .and_then(|ctx| ctx.decoder().audio().ok())
+            .and_then(audio::AudioDecoder::new);
 
-        if let Some(audio_decoder) = audio_decoder {
-            let sample_rate = audio_decoder.rate();
-            let channels = audio_decoder.channels();
+        if let Some(audio_decoder) = decoder {
+            let (tx, rx) = mpsc::sync_channel(audio::AUDIO_QUEUE_CAPACITY);
 
-            if sample_rate > 0 && channels > 0 {
-                let (tx, rx) = mpsc::channel();
+            let player = audio::AudioPlayer::new(
+                audio::AudioPlayerConfig {
+                    sample_rate: audio_decoder.sample_rate(),
+                    channels: audio_decoder.channels(),
+                },
+                rx,
+                running.clone(),
+            );
 
-                let player = audio::AudioPlayer::new(
-                    audio::AudioPlayerConfig {
-                        sample_rate,
-                        channels,
-                    },
-                    rx,
-                    running.clone(),
-                );
-
-                if player.is_some() {
-                    audio_player = player;
-                    Some((
-                        tx,
-                        audio_stream_index,
-                        audio_decoder,
-                        channels as i32,
-                        sample_rate,
-                    ))
-                } else {
-                    eprintln!("Failed to create audio player, continuing without audio");
-                    None
-                }
+            if let Some(player) = player {
+                audio_player = Some(player);
+                audio_stream = Some(player::AudioStream {
+                    sender: tx,
+                    stream_index: audio_stream_index,
+                    decoder: audio_decoder,
+                });
             } else {
-                eprintln!("Invalid audio parameters, continuing without audio");
-                None
+                eprintln!("Failed to create audio player, continuing without audio");
             }
         } else {
             eprintln!("Failed to initialize audio decoder, continuing without audio");
-            None
         }
-    } else {
-        None
-    };
+    }
 
     let preview_mode = is_fzf_preview();
     let mut player = player::Player::new(
@@ -262,6 +307,7 @@ pub fn run(config: &config::Config, protocol: ImageProtocol) -> Result<()> {
             verbose: config.verbose,
             preview_mode,
             center: config.center,
+            pipe_input: is_pipe,
             #[cfg(feature = "sixel-rs")]
             diffusion: config.diffusion.clone(),
             #[cfg(feature = "sixel-rs")]
@@ -273,7 +319,7 @@ pub fn run(config: &config::Config, protocol: ImageProtocol) -> Result<()> {
         eprintln!("fzf preview mode: limiting to first 5 seconds");
     }
 
-    player.run(ictx, video_stream_index, audio_sender, running.clone())?;
+    player.run(ictx, video_stream_index, audio_stream, running.clone())?;
 
     if let Some(mut audio) = audio_player {
         audio.stop();

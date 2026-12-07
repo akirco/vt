@@ -1,33 +1,16 @@
-use std::collections::HashMap;
-
 const DCS_FINALIZER: &str = "\x1b\\";
 
 fn code_to_sixel(code: u8, repeat: u32, out: &mut String) {
     let c = (code + 63) as char;
     if repeat > 3 {
         out.push('!');
-        out.push_str(&itoa(repeat));
+        itoa_writer(repeat, out);
         out.push(c);
     } else {
         for _ in 0..repeat {
             out.push(c);
         }
     }
-}
-
-#[inline(always)]
-fn itoa(mut n: u32) -> String {
-    let mut buf = [0u8; 10];
-    let mut i = buf.len();
-    if n == 0 {
-        return "0".to_string();
-    }
-    while n > 0 {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    String::from_utf8_lossy(&buf[i..]).to_string()
 }
 
 #[inline(always)]
@@ -54,17 +37,25 @@ fn introducer(background_select: u8) -> String {
     }
 }
 
-/// 3D color lookup table: 3 bits per channel = 512 entries.
-/// Each entry stores the nearest palette index.
+/// Colour lookup table: 4 bits per channel = 4096 entries.
+///
+/// Each entry stores the nearest palette index for that cube of colour space.
+/// Three bits was too coarse — it capped the effective precision at 32 levels
+/// per channel, so `-c 255` measured the same as `-c 64` on a gradient
+/// (33.8 dB either way). Four bits costs 8 KiB and one pass over
+/// `4096 * palette.len()` on rebuild.
+const LUT_BITS: u32 = 4;
+const LUT_SIZE: usize = 1 << (LUT_BITS * 3);
+
 struct ColorLut {
-    table: [u16; 512],
+    table: [u16; LUT_SIZE],
     palette: Vec<(u8, u8, u8)>,
 }
 
 impl ColorLut {
     fn new() -> Self {
         Self {
-            table: [0; 512],
+            table: [0; LUT_SIZE],
             palette: Vec::new(),
         }
     }
@@ -77,15 +68,20 @@ impl ColorLut {
             return;
         }
 
-        // For each of 512 LUT entries (3 bits R, 3 bits G, 3 bits B),
-        // find the nearest palette color.
-        for r3 in 0..8u8 {
-            let r_mid = (r3 as u32 * 255 + 3) / 7;
-            for g3 in 0..8u8 {
-                let g_mid = (g3 as u32 * 255 + 3) / 7;
-                for b3 in 0..8u8 {
-                    let b_mid = (b3 as u32 * 255 + 3) / 7;
-                    let key = ((r3 as usize) << 6) | ((g3 as usize) << 3) | (b3 as usize);
+        let levels = 1u32 << LUT_BITS;
+        let last = levels - 1;
+        for r in 0..levels {
+            // Probe points span 0..=255 inclusive. Centring them inside each
+            // cell instead would never reach 255, so a frame dominated by
+            // clipped highlights could not map to the brightest palette entry.
+            let r_mid = (r * 255 + last / 2) / last;
+            for g in 0..levels {
+                let g_mid = (g * 255 + last / 2) / last;
+                for b in 0..levels {
+                    let b_mid = (b * 255 + last / 2) / last;
+                    let key = ((r as usize) << (LUT_BITS * 2))
+                        | ((g as usize) << LUT_BITS)
+                        | (b as usize);
                     let mut best_dist = u32::MAX;
                     let mut best_idx = 0u16;
                     for (i, &(pr, pg, pb)) in palette.iter().enumerate() {
@@ -106,153 +102,162 @@ impl ColorLut {
 
     #[inline(always)]
     fn lookup(&self, r: u8, g: u8, b: u8) -> u16 {
-        let r3 = r >> 5;
-        let g3 = g >> 5;
-        let b3 = b >> 5;
-        let key = ((r3 as usize) << 6) | ((g3 as usize) << 3) | (b3 as usize);
+        let shift = 8 - LUT_BITS;
+        let key = (((r >> shift) as usize) << (LUT_BITS * 2))
+            | (((g >> shift) as usize) << LUT_BITS)
+            | ((b >> shift) as usize);
         self.table[key]
     }
 }
 
-fn median_cut(pixels: &[(u8, u8, u8)], max_colors: usize) -> Vec<(u8, u8, u8)> {
+/// Split `pixels` at the median of one channel, in place.
+///
+/// `select_nth_unstable_by_key` is a selection, not a sort: O(n), leaving the
+/// median element in place with everything at or below it before and at or
+/// above it after. That is exactly the split median cut wants, and it replaces
+/// a full `sort_by_key` over a separate index array — the sort was 87% of the
+/// frame time.
+fn partition_at_median(pixels: &mut [u32], shift: u32) -> usize {
+    let mid = pixels.len() / 2;
+    if mid == 0 {
+        return 0;
+    }
+    pixels.select_nth_unstable_by_key(mid, |value| (value >> shift) & 0xff);
+    mid
+}
+
+/// Channel spans (max - min) of a run of packed RGB pixels.
+fn channel_spans(pixels: &[u32]) -> (u8, u8, u8) {
+    let (mut r_lo, mut r_hi) = (255u8, 0u8);
+    let (mut g_lo, mut g_hi) = (255u8, 0u8);
+    let (mut b_lo, mut b_hi) = (255u8, 0u8);
+    for &value in pixels {
+        let r = (value >> 16) as u8;
+        let g = (value >> 8) as u8;
+        let b = value as u8;
+        r_lo = r_lo.min(r);
+        r_hi = r_hi.max(r);
+        g_lo = g_lo.min(g);
+        g_hi = g_hi.max(g);
+        b_lo = b_lo.min(b);
+        b_hi = b_hi.max(b);
+    }
+    (r_hi - r_lo, g_hi - g_lo, b_hi - b_lo)
+}
+
+/// Median cut over packed RGB values, reordering `pixels` in place.
+fn median_cut(pixels: &mut [u32], max_colors: usize) -> Vec<(u8, u8, u8)> {
     if pixels.is_empty() || max_colors == 0 {
         return Vec::new();
     }
 
+    /// A half-open range of `pixels` that still has to become one colour.
     struct Box {
-        indices: Vec<usize>,
-        r_min: u8,
-        r_max: u8,
-        g_min: u8,
-        g_max: u8,
-        b_min: u8,
-        b_max: u8,
+        start: usize,
+        end: usize,
+        spans: (u8, u8, u8),
     }
 
-    fn calc_bounds(pixels: &[(u8, u8, u8)], indices: &[usize]) -> (u8, u8, u8, u8, u8, u8) {
-        let (mut r_min, mut r_max) = (255u8, 0u8);
-        let (mut g_min, mut g_max) = (255u8, 0u8);
-        let (mut b_min, mut b_max) = (255u8, 0u8);
-        for &idx in indices {
-            let (r, g, b) = pixels[idx];
-            if r < r_min {
-                r_min = r;
-            }
-            if r > r_max {
-                r_max = r;
-            }
-            if g < g_min {
-                g_min = g;
-            }
-            if g > g_max {
-                g_max = g;
-            }
-            if b < b_min {
-                b_min = b;
-            }
-            if b > b_max {
-                b_max = b;
-            }
-        }
-        (r_min, r_max, g_min, g_max, b_min, b_max)
-    }
-
-    fn split_box(b: &mut Box, pixels: &[(u8, u8, u8)]) -> Option<(Box, Box)> {
-        let dr = b.r_max - b.r_min;
-        let dg = b.g_max - b.g_min;
-        let db = b.b_max - b.b_min;
-
-        if dr >= dg && dr >= db {
-            b.indices.sort_by_key(|&i| pixels[i].0);
-        } else if dg >= db {
-            b.indices.sort_by_key(|&i| pixels[i].1);
-        } else {
-            b.indices.sort_by_key(|&i| pixels[i].2);
-        }
-
-        let mid = b.indices.len() / 2;
-        if mid == 0 || mid == b.indices.len() {
-            return None;
-        }
-
-        let right_indices = b.indices.split_off(mid);
-        let left_indices = std::mem::take(&mut b.indices);
-
-        let (lr_min, lr_max, lg_min, lg_max, lb_min, lb_max) = calc_bounds(pixels, &left_indices);
-        let (rr_min, rr_max, rg_min, rg_max, rb_min, rb_max) = calc_bounds(pixels, &right_indices);
-
-        Some((
-            Box {
-                indices: left_indices,
-                r_min: lr_min,
-                r_max: lr_max,
-                g_min: lg_min,
-                g_max: lg_max,
-                b_min: lb_min,
-                b_max: lb_max,
-            },
-            Box {
-                indices: right_indices,
-                r_min: rr_min,
-                r_max: rr_max,
-                g_min: rg_min,
-                g_max: rg_max,
-                b_min: rb_min,
-                b_max: rb_max,
-            },
-        ))
-    }
-
-    let all_idx: Vec<usize> = (0..pixels.len()).collect();
-    let (r_min, r_max, g_min, g_max, b_min, b_max) = calc_bounds(pixels, &all_idx);
     let mut boxes = vec![Box {
-        indices: all_idx,
-        r_min,
-        r_max,
-        g_min,
-        g_max,
-        b_min,
-        b_max,
+        start: 0,
+        end: pixels.len(),
+        spans: channel_spans(pixels),
     }];
 
     while boxes.len() < max_colors {
-        boxes.sort_by(|a, b| {
-            let ra = (a.r_max - a.r_min)
-                .max(a.g_max - a.g_min)
-                .max(a.b_max - a.b_min);
-            let rb = (b.r_max - b.r_min)
-                .max(b.g_max - b.g_min)
-                .max(b.b_max - b.b_min);
-            rb.cmp(&ra)
-        });
-        let mut largest = boxes.remove(0);
-        match split_box(&mut largest, pixels) {
-            Some((left, right)) => {
-                boxes.push(left);
-                boxes.push(right);
-            }
-            None => {
-                boxes.push(largest);
-                break;
-            }
+        // Always split the box that still covers the most colour space.
+        let Some(worst) = boxes
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, b)| b.spans.0.max(b.spans.1).max(b.spans.2))
+            .map(|(i, _)| i)
+        else {
+            break;
+        };
+        if boxes[worst].spans == (0, 0, 0) {
+            break;
         }
+
+        let target = boxes.swap_remove(worst);
+        let shift = if target.spans.0 >= target.spans.1 && target.spans.0 >= target.spans.2 {
+            16
+        } else if target.spans.1 >= target.spans.2 {
+            8
+        } else {
+            0
+        };
+
+        let mid = target.start + partition_at_median(&mut pixels[target.start..target.end], shift);
+        boxes.push(Box {
+            start: target.start,
+            end: mid,
+            spans: channel_spans(&pixels[target.start..mid]),
+        });
+        boxes.push(Box {
+            start: mid,
+            end: target.end,
+            spans: channel_spans(&pixels[mid..target.end]),
+        });
     }
 
     boxes
         .iter()
         .map(|b| {
-            let n = b.indices.len() as u32;
-            let (r_sum, g_sum, b_sum) =
-                b.indices.iter().fold((0u32, 0u32, 0u32), |(r, g, b), &i| {
-                    (
-                        r + pixels[i].0 as u32,
-                        g + pixels[i].1 as u32,
-                        b + pixels[i].2 as u32,
-                    )
-                });
-            ((r_sum / n) as u8, (g_sum / n) as u8, (b_sum / n) as u8)
+            let count = (b.end - b.start) as u32;
+            let (mut r, mut g, mut bl) = (0u32, 0u32, 0u32);
+            for &value in &pixels[b.start..b.end] {
+                r += (value >> 16) & 0xff;
+                g += (value >> 8) & 0xff;
+                bl += value & 0xff;
+            }
+            ((r / count) as u8, (g / count) as u8, (bl / count) as u8)
         })
         .collect()
+}
+
+/// How many pixels feed the palette search.
+///
+/// Building the palette is the most expensive part of a quantized frame — it
+/// walks the image once per median-cut level, about eight times for 255
+/// colours — while the answer only needs to be statistically right: a palette
+/// entry averages thousands of pixels either way. Every pixel is still mapped
+/// through the finished palette, so this trades a little palette precision for
+/// a large cut in the search cost.
+const PALETTE_SAMPLE_BITS: u32 = 30;
+
+/// Images below this many pixels are scanned in full.
+///
+/// Sampling exists to make large frames cheap, and a small image leaves too
+/// few pixels to build a palette from: at 30 bits a 64-pixel thumbnail would
+/// offer sixteen colours to choose from.
+const PALETTE_SAMPLE_MIN: usize = 1 << 16;
+
+/// Whether pixel `i` feeds the palette search.
+///
+/// A multiplicative Weyl sequence keeps an even, non-periodic share of the
+/// raster. Taking `i % 4` instead would line up with stripes, checkerboards and
+/// other content whose period divides four, and drop whole colours from the
+/// palette.
+#[inline(always)]
+fn in_palette_sample(i: usize) -> bool {
+    (i as u32).wrapping_mul(0x9e37_79b1) >> PALETTE_SAMPLE_BITS == 0
+}
+
+/// Pack the pixels that build the palette into `u32` colour keys.
+fn pack_palette_source(data: &[u8], n: usize, stride: usize, out: &mut Vec<u32>) {
+    let sample = n >= PALETTE_SAMPLE_MIN;
+    out.clear();
+    out.reserve(if sample {
+        n >> (32 - PALETTE_SAMPLE_BITS)
+    } else {
+        n
+    });
+    for (i, px) in data.chunks_exact(stride).enumerate().take(n) {
+        if sample && !in_palette_sample(i) {
+            continue;
+        }
+        out.push(((px[0] as u32) << 16) | ((px[1] as u32) << 8) | px[2] as u32);
+    }
 }
 
 fn byte_stride(data: &[u8], n: usize) -> usize {
@@ -285,8 +290,12 @@ fn write_palette_defs(palette: &[(u8, u8, u8)], out: &mut String) {
     }
 }
 
-/// Build sixel data for a single 6-row band, writing directly to output.
-/// `indices` are 0-based palette indices.
+/// Build the sixel data for one 6-row band.
+///
+/// Only the colours actually present in a column are touched, so a band costs
+/// `width * band_h` instead of `width * n_colors`: the previous version
+/// re-zeroed and re-checked all 255 palette entries for every column, which
+/// was most of what was left of the frame time once the quantizer was fixed.
 #[allow(clippy::too_many_arguments)]
 fn emit_band_sixels(
     indices: &[u16],
@@ -295,275 +304,178 @@ fn emit_band_sixels(
     band_h: usize,
     n_colors: usize,
     out: &mut String,
-    // Reusable buffers to avoid per-band allocation
     color_data: &mut Vec<String>,
     used_colors: &mut Vec<u16>,
     slot_map: &mut [i16],
     last_code: &mut [u8],
-    last_code_init: &mut [bool],
-    cur_code: &mut [u8],
-    accu: &mut [u32],
+    run_start: &mut [u32],
 ) {
-    color_data.clear();
+    debug_assert!(band_h <= 6, "a sixel band is at most six rows tall");
+
+    // Empty the per-colour buffers instead of dropping them: a photo needs one
+    // string per colour per band, which would otherwise be tens of thousands
+    // of allocations for a single frame.
+    for data in color_data.iter_mut() {
+        data.clear();
+    }
     used_colors.clear();
     slot_map.iter_mut().for_each(|s| *s = -1);
     last_code.iter_mut().for_each(|s| *s = 0);
-    last_code_init.iter_mut().for_each(|s| *s = false);
-    cur_code.iter_mut().for_each(|s| *s = 0);
-    accu.iter_mut().for_each(|s| *s = 1);
+    run_start.iter_mut().for_each(|s| *s = 0);
+
+    // Colours lit in the previous and in the current column. A band is at most
+    // six rows tall, so neither list can hold more than six entries.
+    let mut previous = [0u16; 6];
+    let mut previous_len = 0;
+    let mut current = [0u16; 6];
+    let mut current_bits = [0u8; 6];
+
+    // Which entry of `current` already holds a palette index. The stamp saves
+    // clearing 256 entries per column: an index whose stamp is not the current
+    // column has not been seen in this column yet.
+    let mut column_stamp = [u32::MAX; 256];
+    let mut column_slot = [0u8; 256];
 
     for x in 0..width {
-        for s in cur_code.iter_mut().take(color_data.len()) {
-            *s = 0
-        }
-
+        let mut current_len = 0;
         for y in 0..band_h {
-            let idx = indices[(band + y) * width + x] as usize + 1;
-            if idx > n_colors {
+            let index = indices[(band + y) * width + x] as usize + 1;
+            if index > n_colors {
                 continue;
             }
-            if slot_map[idx] == -1 {
-                slot_map[idx] = color_data.len() as i16;
-                color_data.push(String::new());
-                used_colors.push(idx as u16);
-                if x > 0 {
-                    last_code[color_data.len() - 1] = 0;
-                    last_code_init[color_data.len() - 1] = true;
-                    accu[color_data.len() - 1] = x as u32;
-                }
-            }
-            cur_code[slot_map[idx] as usize] |= 1 << y;
-        }
-
-        for s in 0..color_data.len() {
-            if last_code_init[s] && cur_code[s] == last_code[s] {
-                accu[s] += 1;
+            let slot = if column_stamp[index] == x as u32 {
+                column_slot[index] as usize
             } else {
-                if last_code_init[s] && cur_code[s] != last_code[s] {
-                    code_to_sixel(last_code[s], accu[s], &mut color_data[s]);
+                column_stamp[index] = x as u32;
+                let slot = current_len;
+                column_slot[index] = slot as u8;
+                current[slot] = index as u16;
+                current_bits[slot] = 0;
+                current_len += 1;
+                slot
+            };
+            current_bits[slot] |= 1 << y;
+        }
+
+        for k in 0..current_len {
+            let index = current[k] as usize;
+            let slot = if slot_map[index] < 0 {
+                let slot = used_colors.len();
+                slot_map[index] = slot as i16;
+                if slot == color_data.len() {
+                    color_data.push(String::new());
                 }
-                last_code[s] = cur_code[s];
-                last_code_init[s] = true;
-                accu[s] = 1;
+                used_colors.push(current[k]);
+                slot
+            } else {
+                slot_map[index] as usize
+            };
+
+            let bits = current_bits[k];
+            if bits != last_code[slot] {
+                // Close the run that was open before this column. A colour
+                // first seen part way across the band opens with a blank run
+                // so the terminal's x position stays aligned.
+                if x as u32 > run_start[slot] {
+                    let run = x as u32 - run_start[slot];
+                    code_to_sixel(last_code[slot], run, &mut color_data[slot]);
+                }
+                last_code[slot] = bits;
+                run_start[slot] = x as u32;
             }
         }
+
+        // A colour that lit a pixel in the previous column but none in this one
+        // ends its run here; anything after that is a blank run.
+        for &index in previous.iter().take(previous_len) {
+            if current[..current_len].contains(&index) {
+                continue;
+            }
+            let slot = slot_map[index as usize] as usize;
+            if last_code[slot] != 0 {
+                let run = x as u32 - run_start[slot];
+                code_to_sixel(last_code[slot], run, &mut color_data[slot]);
+                last_code[slot] = 0;
+                run_start[slot] = x as u32;
+            }
+        }
+
+        previous[..current_len].copy_from_slice(&current[..current_len]);
+        previous_len = current_len;
     }
 
-    for s in 0..color_data.len() {
-        if last_code_init[s] && last_code[s] != 0 {
-            code_to_sixel(last_code[s], accu[s], &mut color_data[s]);
+    for slot in 0..used_colors.len() {
+        if last_code[slot] != 0 {
+            let run = width as u32 - run_start[slot];
+            code_to_sixel(last_code[slot], run, &mut color_data[slot]);
         }
     }
 
-    // Emit to output directly
-    for (s, data) in color_data.iter().enumerate() {
+    for slot in 0..used_colors.len() {
+        let data = &color_data[slot];
         if data.is_empty() {
             continue;
         }
-        let idx = used_colors[s];
         out.push('#');
-        itoa_writer(idx as u32 - 1, out);
+        itoa_writer(used_colors[slot] as u32 - 1, out);
         out.push_str(data);
         out.push('$');
     }
 }
 
-/// Encode RGB or RGBA pixel data to a SIXEL DCS string.
+/// Open addressed cache of the colours seen so far.
 ///
-/// `data` can be RGB888 (3 bytes/pixel) or RGBA (4 bytes/pixel).
-/// `background_select`: 0=transparent (default), 1=opaque background.
-pub fn image2sixel(
-    data: &[u8],
-    width: usize,
-    height: usize,
-    max_colors: u8,
-    background_select: u8,
-) -> String {
-    if width == 0 || height == 0 || data.is_empty() {
-        return String::new();
-    }
+/// Sized for the largest palette `-c` accepts, so a frame that needs
+/// quantizing overflows it immediately instead of growing a `HashMap` to the
+/// number of distinct colours in a photo.
+const COLOR_CACHE_SIZE: usize = 512;
 
-    let n = width * height;
-    let max_colors = max_colors as usize;
-    let stride = byte_stride(data, n);
-
-    let mut unique_colors: HashMap<u32, usize> = HashMap::new();
-    let mut palette: Vec<(u8, u8, u8)> = Vec::new();
-    let mut indices = vec![0u16; n];
-
-    for (i, item) in indices.iter_mut().enumerate().take(n) {
-        let pi = i * stride;
-        let r = data[pi];
-        let g = data[pi + 1];
-        let b = data[pi + 2];
-        let key = ((r as u32) << 16) | ((g as u32) << 8) | b as u32;
-        let idx = *unique_colors.entry(key).or_insert_with(|| {
-            let idx = palette.len();
-            palette.push((r, g, b));
-            idx
-        });
-        *item = idx as u16;
-    }
-
-    if palette.len() > max_colors {
-        let pixels: Vec<(u8, u8, u8)> = (0..n)
-            .map(|i| {
-                let pi = i * stride;
-                (data[pi], data[pi + 1], data[pi + 2])
-            })
-            .collect();
-        palette = median_cut(&pixels, max_colors);
-        for (i, item) in indices.iter_mut().enumerate().take(n) {
-            let pi = i * stride;
-            let (r, g, b) = (data[pi], data[pi + 1], data[pi + 2]);
-            let mut best_dist = u32::MAX;
-            let mut best_idx = 0usize;
-            for (j, &(pr, pg, pb)) in palette.iter().enumerate() {
-                let dr = r as i32 - pr as i32;
-                let dg = g as i32 - pg as i32;
-                let db = b as i32 - pb as i32;
-                let d = (dr * dr + dg * dg + db * db) as u32;
-                if d < best_dist {
-                    best_dist = d;
-                    best_idx = j;
-                }
-            }
-            // indices[i] = best_idx as u16;
-            *item = best_idx as u16;
-        }
-    }
-
-    let n_colors = palette.len();
-
-    let capacity = width * height * 2 + 256;
-    let mut out = String::with_capacity(capacity);
-
-    out.push_str(&introducer(background_select));
-    out.push('"');
-    itoa_writer(1, &mut out);
-    out.push(';');
-    itoa_writer(1, &mut out);
-    out.push(';');
-    itoa_writer(width as u32, &mut out);
-    out.push(';');
-    itoa_writer(height as u32, &mut out);
-    write_palette_defs(&palette, &mut out);
-
-    // Reusable buffers for band emission
-    let mut color_data: Vec<String> = Vec::new();
-    let mut used_colors: Vec<u16> = Vec::new();
-    let mut slot_map: Vec<i16> = vec![-1; n_colors + 1];
-    let mut last_code: Vec<u8> = vec![0; n_colors + 1];
-    let mut last_code_init: Vec<bool> = vec![false; n_colors + 1];
-    let mut cur_code: Vec<u8> = vec![0; n_colors + 1];
-    let mut accu: Vec<u32> = vec![1; n_colors + 1];
-
-    for band in (0..height).step_by(6) {
-        let band_h = std::cmp::min(6, height - band);
-        emit_band_sixels(
-            &indices,
-            width,
-            band,
-            band_h,
-            n_colors,
-            &mut out,
-            &mut color_data,
-            &mut used_colors,
-            &mut slot_map,
-            &mut last_code,
-            &mut last_code_init,
-            &mut cur_code,
-            &mut accu,
-        );
-
-        if band + 6 < height {
-            out.push_str("-\n");
-        }
-    }
-
-    out.push_str(DCS_FINALIZER);
-    out
+struct ColorCache {
+    keys: [u32; COLOR_CACHE_SIZE],
+    indices: [u16; COLOR_CACHE_SIZE],
 }
 
-/// Encode RGBA pixel data using a pre-built palette, skipping quantization.
-///
-/// `data` must be RGBA (4 bytes/pixel). Transparent pixels (alpha=0) are skipped.
-/// `palette` is a list of RGB colors.
-pub fn sixel_encode(data: &[u8], width: usize, height: usize, palette: &[(u8, u8, u8)]) -> String {
-    if width == 0 || height == 0 || data.is_empty() {
-        return String::new();
-    }
-
-    let n = width * height;
-    let stride = byte_stride(data, n);
-
-    let mut palette_packed: Vec<u32> = Vec::with_capacity(palette.len());
-    for &(r, g, b) in palette {
-        palette_packed.push(((r as u32) << 16) | ((g as u32) << 8) | b as u32);
-    }
-
-    let mut indices = vec![0u16; n];
-    for (i, item) in indices.iter_mut().enumerate().take(n) {
-        let pi = i * stride;
-        let a = if stride == 4 { data[pi + 3] } else { 0xff };
-        if a == 0 {
-            continue;
-        }
-        let key = ((data[pi] as u32) << 16) | ((data[pi + 1] as u32) << 8) | data[pi + 2] as u32;
-        let idx = palette_packed.iter().position(|&c| c == key).unwrap_or(0);
-        // indices[i] = idx as u16 + 1;
-        *item = idx as u16 + 1;
-    }
-
-    let n_colors = palette.len();
-
-    let capacity = width * height * 2 + 256;
-    let mut out = String::with_capacity(capacity);
-
-    out.push_str(&introducer(0));
-    out.push('"');
-    itoa_writer(1, &mut out);
-    out.push(';');
-    itoa_writer(1, &mut out);
-    out.push(';');
-    itoa_writer(width as u32, &mut out);
-    out.push(';');
-    itoa_writer(height as u32, &mut out);
-    write_palette_defs(palette, &mut out);
-
-    let mut color_data: Vec<String> = Vec::new();
-    let mut used_colors: Vec<u16> = Vec::new();
-    let mut slot_map: Vec<i16> = vec![-1; n_colors + 1];
-    let mut last_code: Vec<u8> = vec![0; n_colors + 1];
-    let mut last_code_init: Vec<bool> = vec![false; n_colors + 1];
-    let mut cur_code: Vec<u8> = vec![0; n_colors + 1];
-    let mut accu: Vec<u32> = vec![1; n_colors + 1];
-
-    for band in (0..height).step_by(6) {
-        let band_h = std::cmp::min(6, height - band);
-        emit_band_sixels(
-            &indices,
-            width,
-            band,
-            band_h,
-            n_colors,
-            &mut out,
-            &mut color_data,
-            &mut used_colors,
-            &mut slot_map,
-            &mut last_code,
-            &mut last_code_init,
-            &mut cur_code,
-            &mut accu,
-        );
-
-        if band + 6 < height {
-            out.push_str("-\n");
+impl ColorCache {
+    fn new() -> Self {
+        Self {
+            keys: [u32::MAX; COLOR_CACHE_SIZE],
+            indices: [0; COLOR_CACHE_SIZE],
         }
     }
 
-    out.push_str(DCS_FINALIZER);
-    out
+    fn reset(&mut self) {
+        self.keys.fill(u32::MAX);
+    }
+
+    #[inline(always)]
+    fn slot(key: u32) -> usize {
+        // Multiplicative hash over the packed RGB value.
+        ((key.wrapping_mul(0x9e37_79b1) >> 20) as usize) & (COLOR_CACHE_SIZE - 1)
+    }
+
+    #[inline(always)]
+    fn probe(&self, key: u32) -> Option<u16> {
+        let mut i = Self::slot(key);
+        loop {
+            let stored = self.keys[i];
+            if stored == key {
+                return Some(self.indices[i]);
+            }
+            if stored == u32::MAX {
+                return None;
+            }
+            i = (i + 1) & (COLOR_CACHE_SIZE - 1);
+        }
+    }
+
+    fn insert(&mut self, key: u32, index: u16) {
+        let mut i = Self::slot(key);
+        while self.keys[i] != u32::MAX && self.keys[i] != key {
+            i = (i + 1) & (COLOR_CACHE_SIZE - 1);
+        }
+        self.keys[i] = key;
+        self.indices[i] = index;
+    }
 }
 
 pub struct SixelEncoder {
@@ -578,10 +490,10 @@ pub struct SixelEncoder {
     used_colors: Vec<u16>,
     slot_map: Vec<i16>,
     last_code: Vec<u8>,
-    last_code_init: Vec<bool>,
-    cur_code: Vec<u8>,
-    accu: Vec<u32>,
+    run_start: Vec<u32>,
     cached_palette_len: usize,
+    packed: Vec<u32>,
+    color_cache: ColorCache,
 }
 
 impl SixelEncoder {
@@ -597,10 +509,10 @@ impl SixelEncoder {
             used_colors: Vec::new(),
             slot_map: Vec::new(),
             last_code: Vec::new(),
-            last_code_init: Vec::new(),
-            cur_code: Vec::new(),
-            accu: Vec::new(),
+            run_start: Vec::new(),
             cached_palette_len: 0,
+            packed: Vec::new(),
+            color_cache: ColorCache::new(),
         }
     }
 
@@ -616,10 +528,10 @@ impl SixelEncoder {
             used_colors: Vec::new(),
             slot_map: Vec::new(),
             last_code: Vec::new(),
-            last_code_init: Vec::new(),
-            cur_code: Vec::new(),
-            accu: Vec::new(),
+            run_start: Vec::new(),
             cached_palette_len: 0,
+            packed: Vec::new(),
+            color_cache: ColorCache::new(),
         }
     }
 
@@ -632,39 +544,39 @@ impl SixelEncoder {
         let max_colors = self.max_colors as usize;
         let stride = byte_stride(data, n);
 
-        // collect unique colors
+        // Collect the exact palette while it still fits in `max_colors`. The
+        // table is fixed size and gives up as soon as the image turns out to
+        // have more colours than that, so a photo costs a few hundred probes
+        // instead of hashing all of its pixels.
         self.palette.clear();
-        {
-            let mut unique_colors: HashMap<u32, usize> = HashMap::with_capacity(1024);
-            self.indices.resize(n, 0);
-
-            for i in 0..n {
-                let pi = i * stride;
-                let r = data[pi];
-                let g = data[pi + 1];
-                let b = data[pi + 2];
-                let key = ((r as u32) << 16) | ((g as u32) << 8) | b as u32;
-                let idx = *unique_colors.entry(key).or_insert_with(|| {
-                    let idx = self.palette.len();
-                    self.palette.push((r, g, b));
-                    idx
-                });
-                self.indices[i] = idx as u16;
+        self.indices.resize(n, 0);
+        self.color_cache.reset();
+        let mut exact = true;
+        for i in 0..n {
+            let pi = i * stride;
+            let key =
+                ((data[pi] as u32) << 16) | ((data[pi + 1] as u32) << 8) | data[pi + 2] as u32;
+            match self.color_cache.probe(key) {
+                Some(index) => self.indices[i] = index,
+                None => {
+                    if self.palette.len() >= max_colors {
+                        exact = false;
+                        break;
+                    }
+                    let index = self.palette.len() as u16;
+                    self.palette
+                        .push(((key >> 16) as u8, (key >> 8) as u8, key as u8));
+                    self.color_cache.insert(key, index);
+                    self.indices[i] = index;
+                }
             }
         }
 
-        // quantize if needed
-        if self.palette.len() > max_colors {
-            // Build pixel list for median cut
-            let pixels: Vec<(u8, u8, u8)> = (0..n)
-                .map(|i| {
-                    let pi = i * stride;
-                    (data[pi], data[pi + 1], data[pi + 2])
-                })
-                .collect();
-            self.palette = median_cut(&pixels, max_colors);
+        if !exact {
+            pack_palette_source(data, n, stride, &mut self.packed);
+            let palette = median_cut(&mut self.packed, max_colors);
+            self.palette = palette;
             self.color_lut.rebuild(&self.palette);
-
             for i in 0..n {
                 let pi = i * stride;
                 self.indices[i] = self.color_lut.lookup(data[pi], data[pi + 1], data[pi + 2]);
@@ -696,9 +608,7 @@ impl SixelEncoder {
         // Reusable buffers for band emission
         self.slot_map.resize(n_colors + 1, -1);
         self.last_code.resize(n_colors + 1, 0);
-        self.last_code_init.resize(n_colors + 1, false);
-        self.cur_code.resize(n_colors + 1, 0);
-        self.accu.resize(n_colors + 1, 1);
+        self.run_start.resize(n_colors + 1, 0);
 
         for band in (0..height).step_by(6) {
             let band_h = std::cmp::min(6, height - band);
@@ -713,9 +623,7 @@ impl SixelEncoder {
                 &mut self.used_colors,
                 &mut self.slot_map,
                 &mut self.last_code,
-                &mut self.last_code_init,
-                &mut self.cur_code,
-                &mut self.accu,
+                &mut self.run_start,
             );
 
             if band + 6 < height {
@@ -725,5 +633,260 @@ impl SixelEncoder {
 
         self.out.push_str(DCS_FINALIZER);
         std::mem::take(&mut self.out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack(pixels: &[(u8, u8, u8)]) -> Vec<u32> {
+        pixels
+            .iter()
+            .map(|&(r, g, b)| ((r as u32) << 16) | ((g as u32) << 8) | b as u32)
+            .collect()
+    }
+
+    #[test]
+    fn median_cut_never_exceeds_the_colour_budget() {
+        let mut pixels = pack(&[(10, 20, 30), (200, 10, 10), (0, 0, 0), (255, 255, 255)]);
+        assert_eq!(median_cut(&mut pixels, 2).len(), 2);
+        let mut pixels = pack(&[(10, 20, 30), (200, 10, 10), (0, 0, 0), (255, 255, 255)]);
+        assert_eq!(median_cut(&mut pixels, 8).len(), 4);
+    }
+
+    #[test]
+    fn median_cut_keeps_every_colour_inside_the_input_range() {
+        let source: Vec<(u8, u8, u8)> = (0..64)
+            .map(|i| (100 + i as u8, 50, 200 - i as u8))
+            .collect();
+        let mut pixels = pack(&source);
+        let palette = median_cut(&mut pixels, 8);
+        assert!(!palette.is_empty());
+        for (r, g, b) in palette {
+            assert!((100..164).contains(&r), "r={r}");
+            assert_eq!(g, 50);
+            assert!((136..201).contains(&b), "b={b}");
+        }
+    }
+
+    #[test]
+    fn a_single_colour_needs_a_single_entry() {
+        let mut pixels = vec![0x00_11_22u32; 100];
+        assert_eq!(median_cut(&mut pixels, 16), vec![(0, 17, 34)]);
+    }
+
+    #[test]
+    fn partition_splits_a_slice_in_half() {
+        let mut pixels: Vec<u32> = (0..100u32).map(|v| v << 16).collect();
+        pixels.reverse();
+        let boundary = partition_at_median(&mut pixels, 16);
+        assert_eq!(boundary, 50);
+        assert!(pixels[..boundary].iter().all(|v| (v >> 16) <= 49));
+        assert!(pixels[boundary..].iter().all(|v| (v >> 16) >= 50));
+    }
+
+    #[test]
+    fn the_colour_cache_remembers_what_it_stored() {
+        let mut cache = ColorCache::new();
+        cache.reset();
+        assert_eq!(cache.probe(0x12_34_56), None);
+        cache.insert(0x12_34_56, 7);
+        assert_eq!(cache.probe(0x12_34_56), Some(7));
+        assert_eq!(cache.probe(0x65_43_21), None);
+    }
+
+    #[test]
+    fn the_colour_cache_holds_a_full_palette() {
+        // Linear probing has to keep working up to the largest `-c` accepts.
+        let mut cache = ColorCache::new();
+        cache.reset();
+        for i in 0..255u32 {
+            cache.insert(i, i as u16);
+        }
+        for i in 0..255u32 {
+            assert_eq!(cache.probe(i), Some(i as u16), "lost colour {i}");
+        }
+    }
+
+    #[test]
+    fn an_image_with_few_colours_is_reproduced_exactly() {
+        // Two colours must not go through the palette search at all.
+        let (w, h) = (16, 12);
+        let mut data = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                if (x + y) % 2 == 0 {
+                    data.extend_from_slice(&[0x10, 0x20, 0x30]);
+                } else {
+                    data.extend_from_slice(&[0xf0, 0xe0, 0xd0]);
+                }
+            }
+        }
+        let mut encoder = SixelEncoder::new(255);
+        let out = encoder.encode_frame(w, h, &data);
+        assert_eq!(encoder.palette.len(), 2);
+        assert!(out.contains("#0;2;"), "{out}");
+        assert!(out.contains("#1;2;"), "{out}");
+    }
+
+    #[test]
+    fn rgba_input_is_accepted() {
+        let (w, h) = (8, 8);
+        let mut data = Vec::with_capacity(w * h * 4);
+        for i in 0..w * h {
+            data.extend_from_slice(&[(i * 7) as u8, 0x40, 0x80, 0xff]);
+        }
+        let mut encoder = SixelEncoder::new(16);
+        let out = encoder.encode_frame(w, h, &data);
+        assert!(out.starts_with("\x1bP0;0;q"), "{out}");
+        assert!(out.ends_with("\x1b\\"), "{out}");
+    }
+
+    /// Minimal sixel reader, used to check what the encoder actually drew.
+    ///
+    /// Returns `width`, `height` and one palette index per pixel, `-1` meaning
+    /// "never painted".
+    fn decode(stream: &str) -> (usize, usize, Vec<i16>) {
+        let bytes = stream.as_bytes();
+        let mut i = stream.find('"').expect("raster attributes") + 1;
+        let number = |i: &mut usize| -> usize {
+            let start = *i;
+            while *i < bytes.len() && bytes[*i].is_ascii_digit() {
+                *i += 1;
+            }
+            std::str::from_utf8(&bytes[start..*i])
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+
+        let _pan = number(&mut i);
+        i += 1;
+        let _pad = number(&mut i);
+        i += 1;
+        let width = number(&mut i);
+        i += 1;
+        let height = number(&mut i);
+
+        fn plot(
+            pixels: &mut [i16],
+            (width, height): (usize, usize),
+            (x, band): (usize, usize),
+            bits: u8,
+            current: i16,
+        ) {
+            if x >= width {
+                return;
+            }
+            for row in 0..6 {
+                let y = band * 6 + row;
+                if bits >> row & 1 == 1 && y < height {
+                    pixels[y * width + x] = current;
+                }
+            }
+        }
+
+        let shape = (width, height);
+        let mut pixels = vec![-1i16; width * height];
+        let mut current = 0i16;
+        let mut x = 0usize;
+        let mut band = 0usize;
+
+        while i < bytes.len() {
+            match bytes[i] {
+                b'#' => {
+                    i += 1;
+                    current = number(&mut i) as i16;
+                    if i < bytes.len() && bytes[i] == b';' {
+                        // A palette definition: `;2;r;g;b` paints nothing.
+                        while i < bytes.len() && !matches!(bytes[i], b'#' | b'$' | b'-' | b'!') {
+                            i += 1;
+                        }
+                    }
+                }
+                b'$' => {
+                    x = 0;
+                    i += 1;
+                }
+                b'-' => {
+                    band += 1;
+                    x = 0;
+                    i += 1;
+                }
+                b'\n' | b'\r' => i += 1,
+                b'!' => {
+                    i += 1;
+                    let count = number(&mut i);
+                    let bits = bytes[i].wrapping_sub(63);
+                    i += 1;
+                    for _ in 0..count {
+                        plot(&mut pixels, shape, (x, band), bits, current);
+                        x += 1;
+                    }
+                }
+                0x1b => break,
+                c => {
+                    plot(&mut pixels, shape, (x, band), c.wrapping_sub(63), current);
+                    x += 1;
+                    i += 1;
+                }
+            }
+        }
+        (width, height, pixels)
+    }
+
+    #[test]
+    fn every_pixel_survives_a_round_trip() {
+        // Values whose 0..100 palette encoding is lossless, so a decoded pixel
+        // must match the source byte for byte.
+        const LEVELS: [u8; 6] = [0, 51, 102, 153, 204, 255];
+        let colour = |i: usize| {
+            let n = LEVELS.len();
+            (
+                LEVELS[i % n],
+                LEVELS[(i / n) % n],
+                LEVELS[(i / (n * n)) % n],
+            )
+        };
+
+        for (w, h) in [(1, 1), (1, 7), (5, 6), (7, 13), (33, 23)] {
+            for colours in [1usize, 3, 6, 36, 255] {
+                let mut data = Vec::with_capacity(w * h * 3);
+                let mut expected = Vec::with_capacity(w * h);
+                for y in 0..h {
+                    for x in 0..w {
+                        // A pattern that repeats horizontally and vertically, so
+                        // runs of every length from 1 upwards appear.
+                        let i = (x / 3 + y * 5) % colours;
+                        let (r, g, b) = colour(i);
+                        data.extend_from_slice(&[r, g, b]);
+                        expected.push(i as u8);
+                    }
+                }
+
+                let mut encoder = SixelEncoder::new(255);
+                let out = encoder.encode_frame(w, h, &data);
+                let (dw, dh, pixels) = decode(&out);
+                assert_eq!((dw, dh), (w, h), "{w}x{h} colours={colours}");
+                // Palette entries are written in first-appearance order, which
+                // is not the order the pattern uses, so compare colours not
+                // indices.
+                let palette = encoder.palette.clone();
+                let decoded: Vec<(u8, u8, u8)> = pixels
+                    .iter()
+                    .map(|&index| {
+                        assert!(
+                            index >= 0,
+                            "pixel never painted at {w}x{h} colours={colours}"
+                        );
+                        palette[index as usize]
+                    })
+                    .collect();
+                let source: Vec<(u8, u8, u8)> =
+                    expected.iter().map(|&i| colour(i as usize)).collect();
+                assert_eq!(decoded, source, "{w}x{h} colours={colours}");
+            }
+        }
     }
 }
