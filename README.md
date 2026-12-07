@@ -192,13 +192,20 @@ before being kept:
 - touching only the colours present in a column when a band is written, and
   reusing the per-colour string buffers instead of reallocating them every band,
 - building the palette from a sampled quarter of the pixels, which is where
-  most of the remaining time had gone.
+  most of the remaining time had gone,
+- splitting the per-pixel lookup and the band writing across threads, since
+  both are pure functions of the palette and the pixel buffer.
 
-| window | before | after |
-|---|---|---|
-| 1280×720 | 278 ms | 15 ms |
-| 1600×900 | 472 ms | 22 ms |
-| 2560×1400 | 1413 ms | 52 ms |
+| window | before | one thread | workers |
+|---|---|---|---|
+| 1280×720 | 278 ms | 14 ms | 10 ms |
+| 1600×900 | 472 ms | 22 ms | 16 ms |
+| 2560×1400 | 1413 ms | 48 ms | 34 ms |
+
+The worker column is the single-threaded figure divided by the measured
+1.35–1.42x speedup. That ratio was measured by alternating two builds rather
+than from absolute times, because the test machine throttles under sustained
+load and absolute numbers drift by 30% between runs.
 
 The palette search also got finer: it sampled 8 levels per channel, which is
 where the banding on gradients came from. 16 levels costs ~11% more bytes on
@@ -212,8 +219,18 @@ an estimate of the colour distribution — it is just a different one, and here 
 better one. Images that fit the palette are untouched and still reproduced
 exactly.
 
-A 1602×901 window now plays a 24 fps clip at 24.2 fps with no dropped frames;
-the encoder used to exceed the frame budget on its own at that size.
+A 1602×901 window plays a 24 fps clip at 24.2 fps with no dropped frames on an
+idle machine; the encoder used to exceed the frame budget on its own at that
+size. With the CPU throttled the single-threaded encoder drops to 18–19 fps and
+14–17 frames of a 72-frame clip, while the threaded one stays at 22–24 fps and
+drops 1–6.
+
+One layout change was measured and rejected: storing the bands transposed so a
+column's six rows are contiguous. A six-row band already fits in cache and the
+column walk consumes each cache line exactly once, so the strided read costs
+0.6 ms per frame — while building the transposed buffer costs 4.1 ms. The
+remaining time is the per-pixel bookkeeping, not the memory access, so the
+column buffers were merged into one lookup instead.
 
 ## Known limitations
 

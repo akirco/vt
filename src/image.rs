@@ -58,7 +58,7 @@ pub fn run(config: &config::Config, protocol: ImageProtocol) -> Result<()> {
 
     let (cx, cy) = compute_center_offset(tw, th, protocol, config.center);
 
-    let _guard = CursorGuard;
+    let _guard = CursorGuard::new(protocol, cy, th);
     let stdout = std::io::stdout();
     let mut stdout_lock = stdout.lock();
     clear_screen(&mut stdout_lock)?;

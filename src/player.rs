@@ -255,19 +255,19 @@ impl Player {
         mut audio: Option<AudioStream>,
         running: Arc<AtomicBool>,
     ) -> Result<()> {
-        let _cursor_guard = CursorGuard;
-        {
-            let mut lock = io::stdout().lock();
-            clear_screen(&mut lock)?;
-            hide_cursor(&mut lock)?;
-        }
-
         let (center_x, center_y) = crate::terminal::compute_center_offset(
             self.target_width,
             self.target_height,
             self.protocol,
             self.center,
         );
+
+        let _cursor_guard = CursorGuard::new(self.protocol, center_y, self.target_height);
+        {
+            let mut lock = io::stdout().lock();
+            clear_screen(&mut lock)?;
+            hide_cursor(&mut lock)?;
+        }
 
         let start = Instant::now();
         let mut stats = Stats::default();

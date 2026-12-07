@@ -1,13 +1,60 @@
 use crate::protocol::ImageProtocol;
 use std::io::{self, Write};
 
-pub struct CursorGuard;
+/// Restores the cursor when playback ends, and puts it where the shell's next
+/// line belongs.
+///
+/// A sixel image advances the cursor as it is painted, so the prompt naturally
+/// lands below it. A kitty image is an overlay placed at a cell position with
+/// `C=1`, which leaves the cursor at its top-left corner — the prompt would be
+/// printed inside the picture and hidden behind it.
+pub struct CursorGuard {
+    protocol: ImageProtocol,
+    top_row: u32,
+    pixel_height: u32,
+}
+
+impl CursorGuard {
+    pub fn new(protocol: ImageProtocol, top_row: u32, pixel_height: u32) -> Self {
+        Self {
+            protocol,
+            top_row,
+            pixel_height,
+        }
+    }
+}
 
 impl Drop for CursorGuard {
     fn drop(&mut self) {
-        let _ = std::io::stdout().write_all(b"\x1b[?25h\n");
-        let _ = std::io::stdout().flush();
+        let mut out = std::io::stdout();
+        let _ = step_below_image(&mut out, self.protocol, self.top_row, self.pixel_height);
+        let _ = out.write_all(b"\x1b[?25h\n");
+        let _ = out.flush();
     }
+}
+
+/// Move the cursor past the bottom edge of the image.
+///
+/// Walking down from the image's top row with newlines, rather than jumping to
+/// an absolute row, keeps this correct when the image reaches the bottom of the
+/// screen: the terminal scrolls, the picture moves up with the text, and the
+/// cursor still ends up one line below it.
+pub fn step_below_image<W: Write>(
+    w: &mut W,
+    protocol: ImageProtocol,
+    top_row: u32,
+    pixel_height: u32,
+) -> io::Result<()> {
+    if protocol != ImageProtocol::Kitty {
+        return Ok(());
+    }
+    let (_, cell_h) = cell_size();
+    let rows = pixel_height.div_ceil(cell_h.max(1));
+    write!(w, "\x1b[{};1H", top_row + 1)?;
+    for _ in 0..rows {
+        w.write_all(b"\n")?;
+    }
+    Ok(())
 }
 
 pub fn clear_screen<W: Write>(w: &mut W) -> std::io::Result<()> {
@@ -155,4 +202,29 @@ pub fn clear_image(
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_kitty_image_leaves_the_cursor_below_itself() {
+        let mut out = Vec::new();
+        step_below_image(&mut out, ImageProtocol::Kitty, 6, 303).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        // Row 7 (one based), then one newline per row the picture covers.
+        let (_, cell_h) = cell_size();
+        let rows = 303u32.div_ceil(cell_h.max(1));
+        assert!(text.starts_with("\x1b[7;1H"), "{text:?}");
+        assert_eq!(text.matches('\n').count(), rows as usize, "{text:?}");
+    }
+
+    #[test]
+    fn a_sixel_image_needs_no_help_from_us() {
+        // The terminal advances the cursor while painting it.
+        let mut out = Vec::new();
+        step_below_image(&mut out, ImageProtocol::Sixel, 6, 303).unwrap();
+        assert!(out.is_empty());
+    }
 }

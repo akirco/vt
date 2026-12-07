@@ -290,13 +290,34 @@ fn write_palette_defs(palette: &[(u8, u8, u8)], out: &mut String) {
     }
 }
 
+/// Buffers one thread needs while writing bands.
+///
+/// Bands are independent of each other, so splitting the frame between threads
+/// only needs the scratch state kept apart — the palette index buffer is read
+/// shared.
+#[derive(Default)]
+struct BandScratch {
+    color_data: Vec<String>,
+    used_colors: Vec<u16>,
+    slot_map: Vec<i16>,
+    last_code: Vec<u8>,
+    run_start: Vec<u32>,
+}
+
+impl BandScratch {
+    fn resize(&mut self, n_colors: usize) {
+        self.slot_map.resize(n_colors + 1, -1);
+        self.last_code.resize(n_colors + 1, 0);
+        self.run_start.resize(n_colors + 1, 0);
+    }
+}
+
 /// Build the sixel data for one 6-row band.
 ///
 /// Only the colours actually present in a column are touched, so a band costs
 /// `width * band_h` instead of `width * n_colors`: the previous version
 /// re-zeroed and re-checked all 255 palette entries for every column, which
 /// was most of what was left of the frame time once the quantizer was fixed.
-#[allow(clippy::too_many_arguments)]
 fn emit_band_sixels(
     indices: &[u16],
     width: usize,
@@ -304,12 +325,16 @@ fn emit_band_sixels(
     band_h: usize,
     n_colors: usize,
     out: &mut String,
-    color_data: &mut Vec<String>,
-    used_colors: &mut Vec<u16>,
-    slot_map: &mut [i16],
-    last_code: &mut [u8],
-    run_start: &mut [u32],
+    scratch: &mut BandScratch,
 ) {
+    let BandScratch {
+        color_data,
+        used_colors,
+        slot_map,
+        last_code,
+        run_start,
+    } = scratch;
+
     debug_assert!(band_h <= 6, "a sixel band is at most six rows tall");
 
     // Empty the per-colour buffers instead of dropping them: a photo needs one
@@ -330,11 +355,12 @@ fn emit_band_sixels(
     let mut current = [0u16; 6];
     let mut current_bits = [0u8; 6];
 
-    // Which entry of `current` already holds a palette index. The stamp saves
-    // clearing 256 entries per column: an index whose stamp is not the current
-    // column has not been seen in this column yet.
-    let mut column_stamp = [u32::MAX; 256];
-    let mut column_slot = [0u8; 256];
+    // Which entry of `current` already holds a palette index, packed as
+    // `column << 3 | entry`. One array rather than a stamp plus a slot keeps
+    // the per-pixel lookup to a single load: this loop is latency bound, not
+    // bandwidth bound, and an index that still holds `u32::MAX` cannot be
+    // mistaken for the current column because a real column is far smaller.
+    let mut column = [u32::MAX; 256];
 
     for x in 0..width {
         let mut current_len = 0;
@@ -343,12 +369,12 @@ fn emit_band_sixels(
             if index > n_colors {
                 continue;
             }
-            let slot = if column_stamp[index] == x as u32 {
-                column_slot[index] as usize
+            let entry = column[index];
+            let slot = if entry >> 3 == x as u32 {
+                (entry & 7) as usize
             } else {
-                column_stamp[index] = x as u32;
                 let slot = current_len;
-                column_slot[index] = slot as u8;
+                column[index] = ((x as u32) << 3) | slot as u32;
                 current[slot] = index as u16;
                 current_bits[slot] = 0;
                 current_len += 1;
@@ -486,14 +512,26 @@ pub struct SixelEncoder {
     palette: Vec<(u8, u8, u8)>,
     indices: Vec<u16>,
     out: String,
-    color_data: Vec<String>,
-    used_colors: Vec<u16>,
-    slot_map: Vec<i16>,
-    last_code: Vec<u8>,
-    run_start: Vec<u32>,
+    scratches: Vec<BandScratch>,
     cached_palette_len: usize,
     packed: Vec<u32>,
     color_cache: ColorCache,
+}
+
+/// How many rows or bands a worker needs before splitting the work pays off.
+///
+/// Thread start-up is cheap but not free, and a small frame would spend more
+/// time coordinating than encoding.
+const MIN_ITEMS_PER_WORKER: usize = 4;
+
+/// How many threads to use for `items` pieces of work.
+fn worker_count(items: usize) -> usize {
+    // Asked once and remembered: on Linux this reads the cgroup files, which
+    // costs milliseconds in a container — far too much to pay per frame.
+    static AVAILABLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let available =
+        *AVAILABLE.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+    (items / MIN_ITEMS_PER_WORKER).clamp(1, available)
 }
 
 impl SixelEncoder {
@@ -505,11 +543,7 @@ impl SixelEncoder {
             palette: Vec::new(),
             indices: Vec::new(),
             out: String::new(),
-            color_data: Vec::new(),
-            used_colors: Vec::new(),
-            slot_map: Vec::new(),
-            last_code: Vec::new(),
-            run_start: Vec::new(),
+            scratches: vec![BandScratch::default()],
             cached_palette_len: 0,
             packed: Vec::new(),
             color_cache: ColorCache::new(),
@@ -524,11 +558,7 @@ impl SixelEncoder {
             palette: Vec::new(),
             indices: Vec::new(),
             out: String::new(),
-            color_data: Vec::new(),
-            used_colors: Vec::new(),
-            slot_map: Vec::new(),
-            last_code: Vec::new(),
-            run_start: Vec::new(),
+            scratches: vec![BandScratch::default()],
             cached_palette_len: 0,
             packed: Vec::new(),
             color_cache: ColorCache::new(),
@@ -577,10 +607,7 @@ impl SixelEncoder {
             let palette = median_cut(&mut self.packed, max_colors);
             self.palette = palette;
             self.color_lut.rebuild(&self.palette);
-            for i in 0..n {
-                let pi = i * stride;
-                self.indices[i] = self.color_lut.lookup(data[pi], data[pi + 1], data[pi + 2]);
-            }
+            self.lookup_rows(width, height, stride, data);
         } else if self.palette.len() != self.cached_palette_len {
             self.color_lut.rebuild(&self.palette);
             self.cached_palette_len = self.palette.len();
@@ -605,34 +632,129 @@ impl SixelEncoder {
         itoa_writer(height as u32, &mut self.out);
         write_palette_defs(&self.palette, &mut self.out);
 
-        // Reusable buffers for band emission
-        self.slot_map.resize(n_colors + 1, -1);
-        self.last_code.resize(n_colors + 1, 0);
-        self.run_start.resize(n_colors + 1, 0);
-
-        for band in (0..height).step_by(6) {
-            let band_h = std::cmp::min(6, height - band);
-            emit_band_sixels(
-                &self.indices,
-                width,
-                band,
-                band_h,
-                n_colors,
-                &mut self.out,
-                &mut self.color_data,
-                &mut self.used_colors,
-                &mut self.slot_map,
-                &mut self.last_code,
-                &mut self.run_start,
-            );
-
-            if band + 6 < height {
-                self.out.push_str("-\n");
-            }
-        }
+        self.write_bands(width, height, n_colors);
 
         self.out.push_str(DCS_FINALIZER);
         std::mem::take(&mut self.out)
+    }
+
+    /// Map every pixel through the palette lookup table.
+    ///
+    /// Each worker owns a run of whole rows, so the split needs no locking and
+    /// the result does not depend on the number of workers.
+    fn lookup_rows(&mut self, width: usize, height: usize, stride: usize, data: &[u8]) {
+        let workers = worker_count(height);
+        let rows = height.div_ceil(workers);
+        let lut = &self.color_lut;
+        let indices = &mut self.indices;
+
+        if workers == 1 {
+            for (index, px) in indices.iter_mut().zip(data.chunks_exact(stride)) {
+                *index = lut.lookup(px[0], px[1], px[2]);
+            }
+            return;
+        }
+
+        std::thread::scope(|scope| {
+            for (index_rows, pixel_rows) in indices
+                .chunks_mut(rows * width)
+                .zip(data.chunks(rows * stride * width))
+            {
+                scope.spawn(move || {
+                    for (index, px) in index_rows.iter_mut().zip(pixel_rows.chunks_exact(stride)) {
+                        *index = lut.lookup(px[0], px[1], px[2]);
+                    }
+                });
+            }
+        });
+    }
+
+    /// Write the sixel bands, splitting them between workers when there are
+    /// enough to be worth it.
+    ///
+    /// Bands are self-contained — each one defines the colours it uses before
+    /// painting them — so they can be written in any order and concatenated.
+    fn write_bands(&mut self, width: usize, height: usize, n_colors: usize) {
+        let bands = height.div_ceil(6);
+        let workers = worker_count(bands);
+        while self.scratches.len() < workers {
+            self.scratches.push(BandScratch::default());
+        }
+        for scratch in &mut self.scratches {
+            scratch.resize(n_colors);
+        }
+
+        let indices = &self.indices;
+        let scratches = &mut self.scratches[..workers];
+
+        if workers == 1 {
+            let scratch = &mut scratches[0];
+            for band_index in 0..bands {
+                if band_index > 0 {
+                    self.out.push_str("-\n");
+                }
+                let band = band_index * 6;
+                emit_band_sixels(
+                    indices,
+                    width,
+                    band,
+                    (height - band).min(6),
+                    n_colors,
+                    &mut self.out,
+                    scratch,
+                );
+            }
+            return;
+        }
+
+        let per_worker = bands.div_ceil(workers);
+        let pieces: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = scratches
+                .iter_mut()
+                .enumerate()
+                .map(|(worker, scratch)| {
+                    let first = worker * per_worker;
+                    let last = ((worker + 1) * per_worker).min(bands);
+                    scope.spawn(move || {
+                        let mut piece = String::new();
+                        for band_index in first..last {
+                            if band_index > first {
+                                piece.push_str("-\n");
+                            }
+                            let band = band_index * 6;
+                            emit_band_sixels(
+                                indices,
+                                width,
+                                band,
+                                (height - band).min(6),
+                                n_colors,
+                                &mut piece,
+                                scratch,
+                            );
+                        }
+                        piece
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("band worker panicked"))
+                .collect()
+        });
+
+        // A worker with no bands contributes nothing, so skip empty pieces
+        // rather than emitting a separator for them.
+        let mut first = true;
+        for piece in &pieces {
+            if piece.is_empty() {
+                continue;
+            }
+            if !first {
+                self.out.push_str("-\n");
+            }
+            first = false;
+            self.out.push_str(piece);
+        }
     }
 }
 

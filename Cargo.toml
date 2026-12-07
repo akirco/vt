@@ -18,7 +18,7 @@ name = "ratatui"
 required-features = ["ratatui"]
 
 [dependencies]
-base64 = "0.23.1"
+base64 = "0.22.1"
 flate2 = "1.1.11"
 clap = { version = "4.6.10", features = ["derive"], optional = true }
 ctrlc = { version = "3.5.4", optional = true }
@@ -34,7 +34,7 @@ version = "0.30.2"
 optional = true
 
 [dependencies.sixel-rs]
-version = "0.5.0"
+version = "0.5.1"
 optional = true
 
 [dev-dependencies]
