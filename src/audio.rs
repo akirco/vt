@@ -4,7 +4,7 @@ use rodio::stream::DeviceSinkBuilder;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread;
 use std::time::Duration;
 
@@ -26,6 +26,7 @@ const MAX_FLUSH_ROUNDS: usize = 64;
 
 pub struct AudioPlayer {
     running: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -38,6 +39,8 @@ impl AudioPlayer {
         let channels = NonZeroU16::new(config.channels)?;
         let sample_rate = NonZeroU32::new(config.sample_rate)?;
         let running_clone = running.clone();
+        let paused = Arc::new(AtomicBool::new(false));
+        let paused_clone = paused.clone();
 
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
 
@@ -56,11 +59,25 @@ impl AudioPlayer {
 
             let player = Player::connect_new(sink.mixer());
 
-            while let Ok(samples) = samples_rx.recv() {
+            loop {
                 if !running_clone.load(Ordering::Acquire) {
                     break;
                 }
 
+                // The sink has to learn about a pause even while no new
+                // samples arrive, so wait with a timeout instead of blocking
+                // on the queue forever.
+                if paused_clone.load(Ordering::Acquire) {
+                    player.pause();
+                } else {
+                    player.play();
+                }
+
+                let samples = match samples_rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(samples) => samples,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
                 if samples.is_empty() {
                     continue;
                 }
@@ -81,6 +98,7 @@ impl AudioPlayer {
         match ready_rx.recv() {
             Ok(true) => Some(Self {
                 running,
+                paused,
                 handle: Some(handle),
             }),
             _ => {
@@ -90,8 +108,23 @@ impl AudioPlayer {
         }
     }
 
+    /// Pause or resume the sink without tearing down the device.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
+
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+
+    /// Let the queued audio play out, then join the thread.
+    ///
+    /// The caller must drop the sample sender first: the audio thread leaves
+    /// its receive loop on `Disconnected` and drains the sink.
+    pub fn finish(&mut self) {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }

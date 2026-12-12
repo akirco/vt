@@ -56,16 +56,18 @@ pub struct Player {
 ///
 /// Deadlines are absolute, so the time spent encoding a frame never
 /// accumulates into the schedule of the following frames.
-struct FrameClock {
+pub(crate) struct FrameClock {
     time_base: f64,
     frame_duration: f64,
     start: Instant,
     base_pts: Option<i64>,
     next_fallback: Instant,
+    #[cfg_attr(not(feature = "ratatui"), allow(dead_code))]
+    paused_at: Option<Instant>,
 }
 
 /// Verdict on whether a frame is still worth drawing.
-enum Pacing {
+pub(crate) enum Pacing {
     /// The frame is due now.
     Due,
     /// The frame is more than a frame interval behind; drawing it would grow
@@ -74,13 +76,34 @@ enum Pacing {
 }
 
 impl FrameClock {
-    fn new(time_base: f64, frame_duration: f64, start: Instant) -> Self {
+    pub(crate) fn new(time_base: f64, frame_duration: f64, start: Instant) -> Self {
         Self {
             time_base,
             frame_duration,
             start,
             base_pts: None,
             next_fallback: start,
+            paused_at: None,
+        }
+    }
+
+    /// Stop the clock while playback is paused, so the frames after resume are
+    /// not judged against time that passed while nothing was drawn.
+    #[cfg_attr(not(feature = "ratatui"), allow(dead_code))]
+    pub(crate) fn pause(&mut self) {
+        self.paused_at = Some(Instant::now());
+    }
+
+    /// Shift the schedule by the time spent paused.
+    #[cfg_attr(not(feature = "ratatui"), allow(dead_code))]
+    pub(crate) fn resume(&mut self) {
+        if let Some(at) = self.paused_at.take() {
+            let paused = at.elapsed();
+            self.start = self.start.checked_add(paused).unwrap_or(self.start);
+            self.next_fallback = self
+                .next_fallback
+                .checked_add(paused)
+                .unwrap_or(self.next_fallback);
         }
     }
 
@@ -131,7 +154,7 @@ impl FrameClock {
     /// frames simply fall behind the wall clock, and the late ones are skipped
     /// rather than queued: without that, every late frame pushes the next one
     /// further behind and playback slides into permanent slow motion.
-    fn pace(&mut self, pts: Option<i64>) -> Pacing {
+    pub(crate) fn pace(&mut self, pts: Option<i64>) -> Pacing {
         let now = Instant::now();
         let target = self.deadline(pts).min(now + self.max_wait());
 
@@ -162,7 +185,7 @@ struct Stats {
 const MAX_CORRUPT_PACKETS: u32 = 64;
 
 /// What to do with the outcome of one demuxer read.
-enum DemuxStep {
+pub(crate) enum DemuxStep {
     /// A packet is ready.
     Packet,
     /// The stream ended.
@@ -180,7 +203,10 @@ enum DemuxStep {
 /// that can never be demuxed at all — a piped MP4 whose index sits at the end
 /// of the file makes it spin at 100% CPU forever. Counting the failures here
 /// turns that into a reported error.
-fn demux_step(result: std::result::Result<(), ffmpeg::Error>, corrupt: &mut u32) -> DemuxStep {
+pub(crate) fn demux_step(
+    result: std::result::Result<(), ffmpeg::Error>,
+    corrupt: &mut u32,
+) -> DemuxStep {
     match result {
         Ok(()) => {
             *corrupt = 0;

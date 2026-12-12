@@ -322,7 +322,7 @@ pub fn run(config: &config::Config, protocol: ImageProtocol) -> Result<()> {
     player.run(ictx, video_stream_index, audio_stream, running.clone())?;
 
     if let Some(mut audio) = audio_player {
-        audio.stop();
+        audio.finish();
     }
 
     Ok(())

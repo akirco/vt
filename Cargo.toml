@@ -17,6 +17,11 @@ required-features = ["video"]
 name = "ratatui"
 required-features = ["ratatui"]
 
+[[example]]
+name = "ratatui-video"
+path = "examples/ratatui_video.rs"
+required-features = ["ratatui", "video"]
+
 [dependencies]
 base64 = "0.22.1"
 flate2 = "1.1.11"

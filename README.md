@@ -86,6 +86,36 @@ avoids the extra full size intermediate buffer that
 `DynamicImage::resize_exact` allocates (measured peak RSS for a 6000×4000
 source: 72 MB instead of 171 MB).
 
+## Ratatui video player
+
+`vt` also exposes a ratatui widget. The state owns a decode worker; the widget
+paints the newest frame:
+
+```rust
+use vt::ratatui::{VideoPlayer, VideoPlayerState};
+
+let mut state = VideoPlayerState::open("video.mp4", protocol)?;
+// in your draw loop:
+f.render_stateful_widget(VideoPlayer::new(), area, &mut state);
+state.flush_overlay(); // after terminal.draw, for kitty/sixel
+```
+
+Run the example:
+
+```bash
+cargo run --example ratatui-video --features ratatui -- video.mp4 --audio
+```
+
+`VideoPlayerState` supports `toggle_pause` and `stop`, and reports
+`is_finished` / `error` / `notice`. For audio, open with
+`VideoOptions { audio: true, ..Default::default() }`. If the audio device cannot
+be opened, the status line shows `audio device unavailable` and playback
+continues silently. It uses the same decoders
+and encoders as the CLI, so it inherits the same protocol support. Open the
+player before entering raw mode: the kitty shared-memory probe reads the
+terminal reply from stdin. Set `VideoOptions { shared_memory: false, .. }` to
+skip the probe and use base64. Audio/video sync is wall-clock, like the CLI.
+
 ## Install
 
 ```bash
