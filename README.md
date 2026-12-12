@@ -7,6 +7,9 @@ A Rust-based terminal media player for video and image playback in the terminal.
 ## Features
 
 - **Video playback** — FFmpeg decoding for common video formats
+- **A/V sync engine** — demux, video and audio decode run on three bounded
+  threads; the master clock follows the audio device's sample counter (with
+  latency compensation) and hands over to the wall clock on EOF or audio failure
 - **Image support** — load image files directly with automatic fallback to FFmpeg
 - **Audio playback** — optional audio output via `-a` / `--audio`
 - **Auto protocol selection** — prefers Kitty, falls back to Sixel, then HalfBlock
@@ -19,10 +22,34 @@ A Rust-based terminal media player for video and image playback in the terminal.
 
 > Note: Sixel decoding has two implementations. The default built-in encoder works without extra features. The `sixel-rs` backend is enabled with `--features sixel-rs`.
 
+## Architecture
+
+The player engine lives in `src/playback` and is frontend-agnostic: it does not know
+about terminals, graphics protocols or event loops. A `SourceSession` owns one
+media source and the threads behind it:
+
+| thread  | responsibility |
+| ------- | -------------- |
+| demux   | reads packets, keeps audio and video on bounded channels, serves seeks |
+| video   | decodes, paces against the master clock, hands frames to the frontend |
+| audio   | decodes, resamples and feeds the cpal ring buffer |
+
+The frontend (the `vt` binary in `src/video.rs`, or `src/ratatui.rs`) calls
+`session.poll()`, receives `FrameEvent::{Idle, FrameReady, End, Disconnected}`
+and decides what to draw. `FrontendBridge` is the only other edge: a wake-up
+callback, so the core never calls frontend code.
+
+Seeking is coordinated by an epoch counter: the frontend bumps the epoch, the
+decode threads discard anything from an older one, and playback resumes once
+every consumer is ready. A read watchdog interrupts blocked network reads, and
+`shutdown()` joins the threads with a bounded timeout so a stuck driver cannot
+hang the process.
+
 ## Requirements
 
 - Rust toolchain
 - FFmpeg installed (only needed for the `video` feature, which is enabled by default)
+- An audio backend for cpal: ALSA on Linux (macOS/Windows use their system backend)
 
 ## Build
 
@@ -41,9 +68,19 @@ cargo build -r --features ratatui
 
 | Feature    | Default | Description                                                              |
 | ---------- | ------- | ------------------------------------------------------------------------ |
-| `video`    | yes     | FFmpeg decoding, audio playback and the `vt` binary. Needs FFmpeg.       |
-| `ratatui`  | no      | Terminal GUI image renderer (library module + example).                  |
+| `audio`    | yes     | Audio output via cpal + ringbuf. Without it playback is silent and the clock falls back to wall time. |
+| `cli`      | yes     | `vt` binary: argument parsing, terminal drawing, image/video frontends. Implies `video`. |
+| `video`    | via cli | Playback engine: FFmpeg decode, master clock. Needs FFmpeg.              |
+| `ratatui`  | no      | ratatui widgets (image + video) and examples.                            |
+| `pipewire` | yes     | Use cpal's native PipeWire backend (Linux). Falls back to ALSA when PipeWire is unavailable. Needs libpipewire-0.3 at build time. |
 | `sixel-rs` | no      | Use the `sixel-rs` encoder instead of the built-in one.                  |
+
+On a machine without `libpipewire-0.3` (build-time), drop the backend with
+`--no-default-features --features cli,audio`; cpal then uses ALSA directly.
+
+Library users do not need the CLI: `--no-default-features` builds only the
+encoders, protocol detection and terminal helpers, with no FFmpeg, clap or
+ctrlc.
 
 The rendering backends (`sixel`, `kitty`, `halfblock`, `braille`, `ascii`) do not
 depend on FFmpeg. Building the ratatui image viewer without it:
@@ -88,8 +125,9 @@ source: 72 MB instead of 171 MB).
 
 ## Ratatui video player
 
-`vt` also exposes a ratatui widget. The state owns a decode worker; the widget
-paints the newest frame:
+`vt` also exposes a ratatui widget. The state owns a `SourceSession` (the same
+engine the CLI uses); the widget polls its frame events and paints the newest
+frame:
 
 ```rust
 use vt::ratatui::{VideoPlayer, VideoPlayerState};
@@ -114,7 +152,8 @@ continues silently. It uses the same decoders
 and encoders as the CLI, so it inherits the same protocol support. Open the
 player before entering raw mode: the kitty shared-memory probe reads the
 terminal reply from stdin. Set `VideoOptions { shared_memory: false, .. }` to
-skip the probe and use base64. Audio/video sync is wall-clock, like the CLI.
+skip the probe and use base64. Audio/video sync follows the audio device's
+sample clock (wall clock when audio is unavailable), like the CLI.
 
 ## Install
 

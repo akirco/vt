@@ -73,7 +73,6 @@ fn draw(frame: &mut Frame, state: &mut VideoPlayerState, player: VideoPlayer) {
     let [content, status_area] =
         Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
 
-    // A smaller, centered picture with an external border.
     let video_width = (u32::from(content.width) * 60 / 100)
         .max(20)
         .min(u32::from(content.width)) as u16;

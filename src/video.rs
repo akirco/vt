@@ -1,329 +1,278 @@
-use crate::audio;
-use crate::config;
-use crate::error::{Error, Result};
-use crate::player;
-use crate::protocol::ImageProtocol;
-use crate::terminal::{fit_dimensions, is_fzf_preview};
-use ffmpeg::{
-    format::Pixel,
-    software::scaling::{context::Context, flag::Flags},
+//! vt command-line frontend: draws the frame events of
+//! [`crate::playback::SourceSession`] to the terminal.
+//!
+//! The master clock, audio output and demux/decode threads live in
+//! [`crate::playback`] (the video decode thread is [`crate::playback::video`]); this module
+//! only opens the source, scales decoded frames to the terminal's pixel size as
+//! RGB and hands them to the graphics-protocol encoder. The core calls no
+//! terminal API; the polling loop here consumes the frame events.
+
+use std::{
+    io::{self, BufWriter, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
-use ffmpeg_next as ffmpeg;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 
-pub struct VideoDecoder {
-    decoder: ffmpeg::codec::decoder::Video,
-    scaler: Option<Context>,
-    /// Pixel format and size the current scaler was built for.
-    scaled_from: Option<(Pixel, u32, u32)>,
-    target_width: u32,
-    target_height: u32,
-    orig_width: u32,
-    orig_height: u32,
-    decoded_frame: ffmpeg::util::frame::Video,
-    rgb_frame: ffmpeg::util::frame::Video,
-    eof_sent: bool,
-}
+use crate::config;
+use crate::encoders::Encoder;
+use crate::error::Result;
+use crate::playback::{
+    AudioOutput, FrameEvent, FrontendBridge, PlayerState, RgbScaler, SessionInputs, SourceSession,
+    demux::extract_streams, duration_sec, media_open::open_input,
+};
+use crate::protocol::ImageProtocol;
+use crate::terminal::{
+    CursorGuard, clear_screen, compute_center_offset, fit_dimensions, hide_cursor, is_fzf_preview,
+};
 
-impl VideoDecoder {
-    pub fn new(stream: &ffmpeg::format::stream::Stream) -> Result<Self> {
-        let context_decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
-            .map_err(|e| Error::Ffmpeg(e.to_string()))?;
-        let decoder = context_decoder
-            .decoder()
-            .video()
-            .map_err(|e| Error::Ffmpeg(e.to_string()))?;
-        let orig_width = decoder.width();
-        let orig_height = decoder.height();
+/// fzf preview plays only the first seconds: decoding longer in a preview pane is pointless and holds the device.
+const PREVIEW_MAX_SECS: f64 = 5.0;
 
-        Ok(Self {
-            decoder,
-            scaler: None,
-            scaled_from: None,
-            target_width: orig_width,
-            target_height: orig_height,
-            orig_width,
-            orig_height,
-            decoded_frame: ffmpeg::util::frame::Video::empty(),
-            rgb_frame: ffmpeg::util::frame::Video::empty(),
-            eof_sent: false,
-        })
-    }
-
-    pub fn original_dimensions(&self) -> (u32, u32) {
-        (self.orig_width, self.orig_height)
-    }
-
-    pub fn last_frame_pts(&self) -> Option<i64> {
-        self.decoded_frame.pts()
-    }
-
-    /// Set the size frames are scaled to.
-    ///
-    /// The swscale context itself is built from the first decoded frame rather
-    /// than here: stream parameters can arrive without a pixel format — a
-    /// piped MP4 has no extradata until the first packet is decoded — and
-    /// libswscale aborts the whole process instead of returning an error when
-    /// asked to describe a format it does not know.
-    pub fn set_scaling(&mut self, target_width: u32, target_height: u32) -> Result<()> {
-        self.target_width = target_width;
-        self.target_height = target_height;
-        self.scaler = None;
-        self.scaled_from = None;
-        self.rgb_frame = ffmpeg::util::frame::Video::empty();
-        Ok(())
-    }
-
-    /// Build the scaler for the frame that is about to be converted, or reuse
-    /// the existing one when the source has not changed.
-    fn ensure_scaler(&mut self) -> Result<()> {
-        let source = (
-            self.decoded_frame.format(),
-            self.decoded_frame.width(),
-            self.decoded_frame.height(),
-        );
-        if self.scaler.is_some() && self.scaled_from == Some(source) {
-            return Ok(());
-        }
-        if source.0 == Pixel::None || source.1 == 0 || source.2 == 0 {
-            return Err(Error::UndecodableFrame);
-        }
-
-        let scaler = Context::get(
-            source.0,
-            source.1,
-            source.2,
-            Pixel::RGB24,
-            self.target_width,
-            self.target_height,
-            Flags::BILINEAR,
-        )
-        .map_err(|e| Error::Ffmpeg(e.to_string()))?;
-
-        // A fresh context may write a different geometry, so the destination
-        // frame has to be allocated again.
-        self.rgb_frame = ffmpeg::util::frame::Video::empty();
-        self.scaler = Some(scaler);
-        self.scaled_from = Some(source);
-        Ok(())
-    }
-
-    fn copy_frame(&self, output_buffer: &mut Vec<u8>) {
-        let width = self.rgb_frame.width() as usize;
-        let height = self.rgb_frame.height() as usize;
-        let width_bytes = width * 3;
-        let stride = self.rgb_frame.stride(0);
-        let total = width_bytes * height;
-
-        output_buffer.resize(total, 0);
-
-        if stride == width_bytes {
-            output_buffer.copy_from_slice(&self.rgb_frame.data(0)[..total]);
-        } else {
-            for y in 0..height {
-                let src = y * stride;
-                let dst = y * width_bytes;
-                output_buffer[dst..dst + width_bytes]
-                    .copy_from_slice(&self.rgb_frame.data(0)[src..src + width_bytes]);
-            }
-        }
-    }
-
-    fn scale_into(&mut self, output_buffer: &mut Vec<u8>) -> Result<()> {
-        self.ensure_scaler()?;
-        let Some(scaler) = self.scaler.as_mut() else {
-            return Err(Error::ScalingNotSet);
-        };
-        scaler
-            .run(&self.decoded_frame, &mut self.rgb_frame)
-            .map_err(|e| Error::Ffmpeg(e.to_string()))?;
-        self.copy_frame(output_buffer);
-        Ok(())
-    }
-
-    pub fn process_packet(
-        &mut self,
-        packet: &ffmpeg::packet::Packet,
-        output_buffer: &mut Vec<u8>,
-    ) -> Result<bool> {
-        let mut drained = false;
-        loop {
-            match self.decoder.send_packet(packet) {
-                Ok(()) => break,
-                Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {
-                    if self.decoder.receive_frame(&mut self.decoded_frame).is_ok() {
-                        self.scale_into(output_buffer)?;
-                        drained = true;
-                    }
-                }
-                Err(e) => return Err(Error::Ffmpeg(e.to_string())),
-            }
-        }
-
-        if !drained {
-            if self.decoder.receive_frame(&mut self.decoded_frame).is_ok() {
-                self.scale_into(output_buffer)?;
-                return Ok(true);
-            }
-            Ok(false)
-        } else {
-            Ok(true)
-        }
-    }
-
-    /// Signal end of stream and release the frames the decoder still holds.
-    ///
-    /// Returns true when a frame was written to `output_buffer`, false once the
-    /// decoder is drained.
-    pub fn flush(&mut self, output_buffer: &mut Vec<u8>) -> Result<bool> {
-        if !self.eof_sent {
-            match self.decoder.send_eof() {
-                Ok(()) => self.eof_sent = true,
-                Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {}
-                Err(e) => return Err(Error::Ffmpeg(e.to_string())),
-            }
-        }
-
-        if self.decoder.receive_frame(&mut self.decoded_frame).is_ok() {
-            self.scale_into(output_buffer)?;
-            return Ok(true);
-        }
-
-        Ok(false)
-    }
-}
-
+/// Play one source until it ends, the user interrupts, or the preview time is up.
 pub fn run(config: &config::Config, protocol: ImageProtocol) -> Result<()> {
-    ffmpeg::init()?;
-    ffmpeg::log::set_level(ffmpeg::log::Level::Error);
-
     let running = Arc::new(AtomicBool::new(true));
     let running_clone = running.clone();
     ctrlc::set_handler(move || {
         running_clone.store(false, Ordering::Release);
     })?;
 
-    let is_pipe = config.path == "-";
-
-    let ictx = if is_pipe {
-        let mut opts = ffmpeg::Dictionary::new();
-        opts.set("analyzeduration", "5000000");
-        opts.set("probesize", "5000000");
-        ffmpeg::format::input_with_dictionary("pipe:0", opts)?
+    // Piped input goes to FFmpeg as pipe:0; local files/links/yt-dlp are dispatched by open_input.
+    let source = if config.path == "-" {
+        "pipe:0"
     } else {
-        ffmpeg::format::input(&config.path)?
+        config.path.as_str()
+    };
+    let opened = open_input(source)?;
+    let info = extract_streams(&opened.ictx)?;
+    let dur = duration_sec(&opened.ictx);
+    let (target_width, target_height) = fit_dimensions(
+        info.disp_w.max(1),
+        info.disp_h.max(1),
+        config.scale,
+        config.size,
+        protocol,
+    );
+
+    // Without audio, give the session a disabled output: the core only builds a stream when device/config exist.
+    let audio = if config.audio {
+        AudioOutput::detect()
+    } else {
+        AudioOutput::disabled()
     };
 
-    let video_stream = ictx
-        .streams()
-        .best(ffmpeg::media::Type::Video)
-        .or_else(|| {
-            ictx.streams().find(|s| {
-                matches!(
-                    s.parameters().id(),
-                    ffmpeg::codec::Id::H264
-                        | ffmpeg::codec::Id::HEVC
-                        | ffmpeg::codec::Id::H265
-                        | ffmpeg::codec::Id::VP8
-                        | ffmpeg::codec::Id::VP9
-                        | ffmpeg::codec::Id::AV1
-                        | ffmpeg::codec::Id::MPEG4
-                )
-            })
-        })
-        .ok_or_else(|| {
-            if is_pipe {
-                Error::Ffmpeg(
-                    "Cannot detect video stream from pipe. \
-                     The container format may not support this codec via pipe. \
-                     Try: yt-dlp -o - --remux-video mp4 <URL> | vt"
-                        .to_string(),
-                )
-            } else {
-                Error::NoVideoStream
+    if config.audio && !audio.is_available() {
+        eprintln!("audio device unavailable; playing silently");
+    }
+
+    let state = PlayerState::new();
+    // The CLI consumes events by polling every 2ms, so the wake-up callback has nothing to do.
+    let events = Arc::new(FrontendBridge::new(|| {}));
+    let mut session = SourceSession::new(SessionInputs {
+        ictx: opened.ictx,
+        ytdlp_child: opened.child,
+        watchdog: opened.watchdog,
+        info,
+        dur,
+        paused: state.paused.clone(),
+        volume: state.volume.clone(),
+        mute: state.mute.clone(),
+        audio: &audio,
+        events,
+        seekable: opened.seekable,
+    });
+    session.start(&state);
+
+    // Clear the screen only after the first frame, so a failed open leaves no empty terminal.
+    loop {
+        match session.poll() {
+            FrameEvent::FrameReady => break,
+            FrameEvent::End | FrameEvent::Disconnected => {
+                session.shutdown();
+                return Ok(());
             }
-        })?;
-    let video_stream_index = video_stream.index();
-
-    let decoder = VideoDecoder::new(&video_stream)?;
-    let (orig_width, orig_height) = decoder.original_dimensions();
-
-    let (target_width, target_height) =
-        fit_dimensions(orig_width, orig_height, config.scale, config.size, protocol);
-
-    let mut audio_player = None;
-    let mut audio_stream = None;
-    let audio_stream_info = if config.audio {
-        ictx.streams()
-            .best(ffmpeg::media::Type::Audio)
-            .map(|s| (s.index(), s.parameters()))
-    } else {
-        None
-    };
-
-    if let Some((audio_stream_index, audio_params)) = audio_stream_info {
-        let decoder = ffmpeg::codec::context::Context::from_parameters(audio_params)
-            .ok()
-            .and_then(|ctx| ctx.decoder().audio().ok())
-            .and_then(audio::AudioDecoder::new);
-
-        if let Some(audio_decoder) = decoder {
-            let (tx, rx) = mpsc::sync_channel(audio::AUDIO_QUEUE_CAPACITY);
-
-            let player = audio::AudioPlayer::new(
-                audio::AudioPlayerConfig {
-                    sample_rate: audio_decoder.sample_rate(),
-                    channels: audio_decoder.channels(),
-                },
-                rx,
-                running.clone(),
-            );
-
-            if let Some(player) = player {
-                audio_player = Some(player);
-                audio_stream = Some(player::AudioStream {
-                    sender: tx,
-                    stream_index: audio_stream_index,
-                    decoder: audio_decoder,
-                });
-            } else {
-                eprintln!("Failed to create audio player, continuing without audio");
+            _ => {
+                if !running.load(Ordering::Acquire) {
+                    session.shutdown();
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(2));
             }
-        } else {
-            eprintln!("Failed to initialize audio decoder, continuing without audio");
         }
     }
 
     let preview_mode = is_fzf_preview();
-    let mut player = player::Player::new(
-        &video_stream,
-        player::PlayerConfig {
-            target_width,
-            target_height,
-            protocol,
-            colors: config.colors,
-            verbose: config.verbose,
-            preview_mode,
-            center: config.center,
-            pipe_input: is_pipe,
-            #[cfg(feature = "sixel-rs")]
-            diffusion: config.diffusion.clone(),
-            #[cfg(feature = "sixel-rs")]
-            quality: config.quality.clone(),
-        },
-    )?;
-
     if preview_mode && config.verbose {
-        eprintln!("fzf preview mode: limiting to first 5 seconds");
+        eprintln!("fzf preview mode: limiting to first {PREVIEW_MAX_SECS:.0} seconds");
+    }
+    let (center_x, center_y) =
+        compute_center_offset(target_width, target_height, protocol, config.center);
+    let _cursor_guard = CursorGuard::new(protocol, center_y, target_height);
+    {
+        let mut lock = io::stdout().lock();
+        clear_screen(&mut lock)?;
+        hide_cursor(&mut lock)?;
     }
 
-    player.run(ictx, video_stream_index, audio_stream, running.clone())?;
-
-    if let Some(mut audio) = audio_player {
-        audio.finish();
+    let mut encoder = build_encoder(protocol, config)?;
+    let mut scaler = RgbScaler::new();
+    let mut out = BufWriter::with_capacity(8 * 1024 * 1024, io::stdout());
+    let shared_memory = encoder.probe_shared_memory(&mut out);
+    if config.verbose && protocol == ImageProtocol::Kitty {
+        eprintln!(
+            "kitty transfer: {}",
+            if shared_memory {
+                "shared memory (t=s)"
+            } else {
+                "base64 (t=d)"
+            }
+        );
     }
 
+    // The status row and protocol name depend only on the encoder; compute them once.
+    let status_row = encoder.cell_count(0, target_height as usize).1 + 2;
+    let protocol_name = encoder.protocol_name();
+    let transport = if protocol != ImageProtocol::Kitty {
+        ""
+    } else if shared_memory {
+        "/shm"
+    } else {
+        "/b64"
+    };
+
+    let started = Instant::now();
+    let mut rendered = 0u64;
+    let mut last_status = Instant::now();
+
+    // Waiting for the first frame already stored one: draw it now. A
+    // single-frame source (images through the FFmpeg fallback) produces no
+    // further frame events, so skipping this leaves a black screen.
+    if draw_current(
+        &state,
+        &mut scaler,
+        &mut encoder,
+        target_width,
+        target_height,
+        center_x,
+        center_y,
+        &mut out,
+    )? {
+        rendered += 1;
+    }
+
+    loop {
+        if !running.load(Ordering::Acquire) {
+            break;
+        }
+        match session.poll() {
+            FrameEvent::FrameReady => {
+                if !draw_current(
+                    &state,
+                    &mut scaler,
+                    &mut encoder,
+                    target_width,
+                    target_height,
+                    center_x,
+                    center_y,
+                    &mut out,
+                )? {
+                    continue;
+                }
+                rendered += 1;
+                if preview_mode && current_sec(&state) >= PREVIEW_MAX_SECS {
+                    break;
+                }
+                if config.verbose && last_status.elapsed() >= Duration::from_millis(500) {
+                    write_status(
+                        &mut out,
+                        status_row,
+                        protocol_name,
+                        transport,
+                        target_width,
+                        target_height,
+                        config.colors,
+                        rendered,
+                        started,
+                    )?;
+                    last_status = Instant::now();
+                }
+            }
+            FrameEvent::End | FrameEvent::Disconnected => break,
+            _ => std::thread::sleep(Duration::from_millis(2)),
+        }
+    }
+    session.shutdown();
+    Ok(())
+}
+
+/// Scale, encode and write the frame currently in the slot; returns false when no frame is available.
+#[allow(clippy::too_many_arguments)]
+fn draw_current(
+    state: &PlayerState,
+    scaler: &mut RgbScaler,
+    encoder: &mut Encoder,
+    width: u32,
+    height: u32,
+    x: u32,
+    y: u32,
+    out: &mut dyn Write,
+) -> Result<bool> {
+    let store = state.frame_store.borrow();
+    let Some(frame) = store.as_ref() else {
+        return Ok(false);
+    };
+    let Ok(rgb) = scaler.rgb(frame, width, height) else {
+        return Ok(false);
+    };
+    encoder.encode_frame_at(width as usize, height as usize, rgb, x, y, out)?;
+    Ok(true)
+}
+
+fn build_encoder(protocol: ImageProtocol, config: &config::Config) -> Result<Encoder> {
+    #[cfg(feature = "sixel-rs")]
+    if protocol == ImageProtocol::Sixel {
+        let diffusion = crate::encoders::sixel_rs::diffusion_from_str(&config.diffusion)
+            .unwrap_or(sixel_rs::optflags::DiffusionMethod::Auto);
+        let quality = crate::encoders::sixel_rs::quality_from_str(&config.quality)
+            .unwrap_or(sixel_rs::optflags::Quality::Auto);
+        return Encoder::new_sixel_rs(config.colors, diffusion, quality);
+    }
+    Encoder::new(protocol, config.colors)
+}
+
+// Playback position of the current frame in seconds; 0 when the frame was recycled, so the preview check does not fire early.
+fn current_sec(state: &PlayerState) -> f64 {
+    state
+        .frame_store
+        .borrow()
+        .as_ref()
+        .map_or(0.0, |frame| frame.pts_sec)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_status(
+    out: &mut dyn Write,
+    status_row: u32,
+    protocol_name: &str,
+    transport: &str,
+    width: u32,
+    height: u32,
+    colors: u8,
+    rendered: u64,
+    started: Instant,
+) -> Result<()> {
+    let elapsed = started.elapsed().as_secs_f64();
+    let fps = if elapsed > 0.0 {
+        rendered as f64 / elapsed
+    } else {
+        0.0
+    };
+    write!(
+        out,
+        "\x1b[{status_row};1H\x1b[1mFPS:{fps:.1} F:{rendered} T:{elapsed:.1}s {width}x{height} C:{colors} P:{protocol_name}{transport} \x1b[0m\r",
+    )?;
+    out.flush()?;
     Ok(())
 }

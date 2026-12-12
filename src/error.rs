@@ -8,6 +8,9 @@ pub enum Error {
     #[error("No video stream found")]
     NoVideoStream,
 
+    #[error("Audio error: {0}")]
+    Audio(String),
+
     #[error("Sixel encoder error: {0}")]
     Sixel(String),
 
@@ -20,6 +23,9 @@ pub enum Error {
     #[error("Decoder produced a frame without a usable pixel format")]
     UndecodableFrame,
 
+    #[error("{0}")]
+    Playback(String),
+
     #[error("Args error: {0}")]
     Args(String),
 
@@ -27,6 +33,7 @@ pub enum Error {
     Image(String),
 }
 
+#[cfg(any(feature = "cli", feature = "ratatui"))]
 impl From<image::ImageError> for Error {
     fn from(e: image::ImageError) -> Self {
         Error::Image(e.to_string())
@@ -42,7 +49,7 @@ impl From<ffmpeg_next::Error> for Error {
     }
 }
 
-#[cfg(feature = "video")]
+#[cfg(feature = "cli")]
 impl From<ctrlc::Error> for Error {
     fn from(e: ctrlc::Error) -> Self {
         Error::Io(std::io::Error::other(e.to_string()))

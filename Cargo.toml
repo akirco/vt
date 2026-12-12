@@ -4,6 +4,15 @@ version = "0.1.0"
 edition = "2024"
 description = "A terminal media player written in Rust."
 
+[features]
+default = ["audio", "cli", "pipewire"]
+audio = ["dep:cpal", "dep:ringbuf"]
+cli = ["dep:clap", "dep:ctrlc", "dep:image", "video"]
+pipewire = ["audio", "cpal/pipewire"]
+ratatui = ["dep:image", "dep:ratatui-core", "dep:ratatui-widgets"]
+sixel-rs = ["dep:sixel-rs"]
+video = ["dep:ffmpeg-next"]
+
 [lib]
 name = "vt"
 path = "src/lib.rs"
@@ -11,7 +20,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "vt"
 path = "src/main.rs"
-required-features = ["video"]
+required-features = ["cli"]
 
 [[example]]
 name = "ratatui"
@@ -24,18 +33,48 @@ required-features = ["ratatui", "video"]
 
 [dependencies]
 base64 = "0.22.1"
-flate2 = "1.1.11"
 clap = { version = "4.6.10", features = ["derive"], optional = true }
+cpal = { version = "0.18.2", optional = true }
 ctrlc = { version = "3.5.4", optional = true }
-ffmpeg-next = { version = "9.1.0", optional = true }
-image = "0.25.10"
+ffmpeg-next = { version = "9.1.0", default-features = false, features = ["filter", "format", "software-resampling", "software-scaling"], optional = true }
+flate2 = "1.1.11"
+image = {
+  version = "0.25.10",
+  default-features = false,
+  features = [
+    "bmp",
+    "dds",
+    "exr",
+    "ff",
+    "gif",
+    "hdr",
+    "ico",
+    "jpeg",
+    "png",
+    "pnm",
+    "qoi",
+    "rayon",
+    "tga",
+    "tiff",
+    "webp",
+  ],
+  optional = true
+}
 libc = "0.2.191"
-rodio = {version = "0.22.2",default-features = false,features = ["mp4", "playback"],optional = true}
+ringbuf = { version = "0.6.0", features = ["std"], optional = true }
 terminal_size = "0.4.4"
 thiserror = "2.0.21"
 
-[dependencies.ratatui]
-version = "0.30.2"
+[dependencies.ratatui-core]
+version = "0.1.2"
+default-features = false
+features = ["std"]
+optional = true
+
+[dependencies.ratatui-widgets]
+version = "0.3.2"
+default-features = false
+features = ["std"]
 optional = true
 
 [dependencies.sixel-rs]
@@ -45,12 +84,6 @@ optional = true
 [dev-dependencies]
 crossterm = "0.29.0"
 ratatui = "0.30.2"
-
-[features]
-default = ["video"]
-video = ["dep:clap", "dep:ctrlc", "dep:ffmpeg-next", "dep:rodio"]
-ratatui = ["dep:ratatui"]
-sixel-rs = ["dep:sixel-rs"]
 
 [profile.release]
 opt-level = 3

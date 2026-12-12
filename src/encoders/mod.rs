@@ -1,12 +1,20 @@
-use crate::ascii::AsciiEncoder;
-use crate::braille::BrailleEncoder;
-use crate::halfblock::HalfBlockEncoder;
-use crate::kitty::KittyEncoder;
+pub mod ascii;
+pub mod braille;
+pub mod halfblock;
+pub mod kitty;
+pub mod sixel;
+#[cfg(feature = "sixel-rs")]
+pub mod sixel_rs;
+
 use crate::protocol::ImageProtocol;
-use crate::sixel::SixelEncoder;
+use ascii::AsciiEncoder;
+use braille::BrailleEncoder;
+use halfblock::HalfBlockEncoder;
+use kitty::KittyEncoder;
+use sixel::SixelEncoder;
 
 #[cfg(feature = "sixel-rs")]
-use crate::sixel_rs::SixelRsEncoder;
+use sixel_rs::SixelRsEncoder;
 
 use std::io::{self, Write};
 
@@ -19,6 +27,7 @@ fn cursor_move(payload: String, x: u32, y: u32) -> String {
     }
 }
 
+/// Result of one render: the encoded sequence plus the terminal cells it occupies.
 pub struct RenderResult {
     pub stream: String,
     pub cols: u32,
@@ -69,8 +78,8 @@ impl Encoder {
     #[cfg(feature = "sixel-rs")]
     pub fn new_sixel_rs(
         max_colors: u8,
-        diffusion: sixel_rs::optflags::DiffusionMethod,
-        quality: sixel_rs::optflags::Quality,
+        diffusion: ::sixel_rs::optflags::DiffusionMethod,
+        quality: ::sixel_rs::optflags::Quality,
     ) -> crate::error::Result<Self> {
         Ok(Self::SixelRs(SixelRsEncoder::new(
             max_colors, diffusion, quality,
@@ -126,6 +135,21 @@ impl Encoder {
         }
     }
 
+    /// Encode one frame and return the sequence plus the cells it occupies.
+    pub fn render(
+        &mut self,
+        width: usize,
+        height: usize,
+        data: &[u8],
+        x: u32,
+        y: u32,
+    ) -> RenderResult {
+        let stream = self.encode_to_string(width, height, data, x, y);
+        let (cols, rows) = self.cell_count(width, height);
+        RenderResult { stream, cols, rows }
+    }
+
+    /// Encode one frame into writer at the current cursor position.
     pub fn encode_frame(
         &mut self,
         width: usize,
@@ -141,7 +165,7 @@ impl Encoder {
             #[cfg(feature = "sixel-rs")]
             Self::SixelRs(enc) => {
                 enc.encode_frame(width, height, rgb_data)
-                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                    .map_err(|e| io::Error::other(e.to_string()))?;
             }
             Self::Kitty(enc) => {
                 enc.encode_frame(writer, width, height, rgb_data, 0, 0)?;
@@ -183,7 +207,7 @@ impl Encoder {
                 }
                 writer.flush()?;
                 enc.encode_frame(width, height, rgb_data)
-                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                    .map_err(|e| io::Error::other(e.to_string()))?;
             }
             Self::Kitty(enc) => {
                 enc.encode_frame(writer, width, height, rgb_data, x, y)?;
@@ -201,19 +225,6 @@ impl Encoder {
         writer.flush()
     }
 
-    pub fn render(
-        &mut self,
-        width: usize,
-        height: usize,
-        data: &[u8],
-        x: u32,
-        y: u32,
-    ) -> RenderResult {
-        let stream = self.encode_to_string(width, height, data, x, y);
-        let (cols, rows) = self.cell_count(width, height);
-        RenderResult { stream, cols, rows }
-    }
-
     /// Ask the terminal to accept shared memory transfers (`t=s`).
     ///
     /// Only kitty has such a transport, so every other encoder reports false
@@ -225,14 +236,6 @@ impl Encoder {
                 let _ = writer.flush();
                 enabled
             }
-            _ => false,
-        }
-    }
-
-    /// Whether frames are going out over shared memory rather than base64.
-    pub fn uses_shared_memory(&self) -> bool {
-        match self {
-            Self::Kitty(enc) => enc.uses_shared_memory(),
             _ => false,
         }
     }
@@ -256,20 +259,6 @@ impl Encoder {
             Self::Braille(_) => ((pixel_w as u32).div_ceil(2), (pixel_h as u32).div_ceil(4)),
             Self::Ascii(_) => (pixel_w as u32, pixel_h as u32),
             _ => ((pixel_w as u32).div_ceil(cw), (pixel_h as u32).div_ceil(ch)),
-        }
-    }
-
-    /// Terminal row the status line should be drawn on.
-    ///
-    /// `target_height` is a pixel height, so it has to be converted into cell
-    /// rows according to how many pixel rows each protocol packs into a cell.
-    pub fn status_row(&self, target_height: u32) -> u32 {
-        let (_, cell_h) = crate::terminal::cell_size();
-        match self {
-            Self::HalfBlock(_) => target_height.div_ceil(2) + 2,
-            Self::Braille(_) => target_height.div_ceil(4) + 2,
-            Self::Ascii(_) => target_height + 2,
-            _ => target_height.div_ceil(cell_h) + 2,
         }
     }
 }

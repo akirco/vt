@@ -1,5 +1,5 @@
 use crate::config;
-use crate::encoder::Encoder;
+use crate::encoders::Encoder;
 use crate::error::Result;
 use crate::protocol::ImageProtocol;
 use crate::terminal::{

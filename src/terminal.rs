@@ -8,12 +8,14 @@ use std::io::{self, Write};
 /// lands below it. A kitty image is an overlay placed at a cell position with
 /// `C=1`, which leaves the cursor at its top-left corner — the prompt would be
 /// printed inside the picture and hidden behind it.
+#[cfg(feature = "cli")]
 pub struct CursorGuard {
     protocol: ImageProtocol,
     top_row: u32,
     pixel_height: u32,
 }
 
+#[cfg(feature = "cli")]
 impl CursorGuard {
     pub fn new(protocol: ImageProtocol, top_row: u32, pixel_height: u32) -> Self {
         Self {
@@ -24,6 +26,7 @@ impl CursorGuard {
     }
 }
 
+#[cfg(feature = "cli")]
 impl Drop for CursorGuard {
     fn drop(&mut self) {
         let mut out = std::io::stdout();
@@ -39,6 +42,7 @@ impl Drop for CursorGuard {
 /// an absolute row, keeps this correct when the image reaches the bottom of the
 /// screen: the terminal scrolls, the picture moves up with the text, and the
 /// cursor still ends up one line below it.
+#[cfg(feature = "cli")]
 pub fn step_below_image<W: Write>(
     w: &mut W,
     protocol: ImageProtocol,
@@ -57,14 +61,17 @@ pub fn step_below_image<W: Write>(
     Ok(())
 }
 
+#[cfg(feature = "cli")]
 pub fn clear_screen<W: Write>(w: &mut W) -> std::io::Result<()> {
     write!(w, "\x1b[2J")
 }
 
+#[cfg(feature = "cli")]
 pub fn hide_cursor<W: Write>(w: &mut W) -> io::Result<()> {
     write!(w, "\x1b[?25l")
 }
 
+#[cfg(feature = "cli")]
 pub fn is_fzf_preview() -> bool {
     std::env::var("FZF_PREVIEW").is_ok() || std::env::var("FZF_PREVIEW_LINES").is_ok()
 }
@@ -92,6 +99,7 @@ pub fn cell_size() -> (u32, u32) {
     (9, 18)
 }
 
+#[cfg(feature = "cli")]
 pub fn fit_dimensions(
     orig_w: u32,
     orig_h: u32,
@@ -132,6 +140,7 @@ pub fn fit_dimensions(
     (target_w.max(1), target_h.max(1))
 }
 
+#[cfg(feature = "cli")]
 pub fn compute_center_offset(
     tw: u32,
     th: u32,
@@ -204,7 +213,7 @@ pub fn clear_image(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cli"))]
 mod tests {
     use super::*;
 
